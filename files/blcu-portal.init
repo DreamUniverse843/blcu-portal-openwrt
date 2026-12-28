@@ -30,7 +30,10 @@ start_service() {
 		procd_close_instance
 	fi
 	if [ "$uplink_mode" = pool ] || { [ "$uplink_mode" = legacy ] && [ "$pool_enabled" -eq 1 ]; }; then
+		local check_duplicates
+		config_get check_duplicates main check_duplicate_accounts 1
 		procd_open_instance pool
+		procd_set_param env "BLCU_CHECK_DUPLICATES=$check_duplicates"
 		procd_set_param command /usr/bin/blcu-portal pool-watch --interface "$interface" \
 			--server-ip "$server_ip" --server-ipv6 "$server_ipv6" --address-mode "$address_mode" \
 			--interval "$interval" --threshold "$threshold" --uplink-mode "$uplink_mode"

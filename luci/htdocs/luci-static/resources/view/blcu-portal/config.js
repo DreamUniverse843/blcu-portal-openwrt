@@ -7,8 +7,8 @@
 'require uci';
 'require view';
 
-const status = rpc.declare({ object: 'blcu-portal', method: 'status', reject: true });
-const accountSummary = rpc.declare({ object: "blcu-portal", method: "account", reject: true });
+const status = rpc.declare({ object: 'blcu-portal', method: 'status', params: [ 'interface' ], reject: true });
+const accountSummary = rpc.declare({ object: 'blcu-portal', method: 'account', params: [ 'interface' ], reject: true });
 const credentials = rpc.declare({
 	object: 'blcu-portal',
 	method: 'credentials',
@@ -21,19 +21,19 @@ const checkUpdate = rpc.declare({ object: 'blcu-portal', method: 'check-update',
 const poolState = rpc.declare({ object: 'blcu-portal', method: 'pool', reject: true });
 const poolSave = rpc.declare({
 	object: 'blcu-portal', method: 'pool-save',
-	params: [ 'interface', 'account', 'password', 'enabled' ], reject: true
+	params: [ 'interface', 'account', 'password', 'enabled', 'server_ip', 'nas_ip' ], reject: true
 });
 const poolRemove = rpc.declare({
 	object: 'blcu-portal', method: 'pool-remove', params: [ 'interface' ], reject: true
 });
 const ipv6State = rpc.declare({ object: 'blcu-portal', method: 'ipv6', reject: true });
-const login = rpc.declare({ object: 'blcu-portal', method: 'login', reject: true });
+const login = rpc.declare({ object: 'blcu-portal', method: 'login', params: [ 'interface' ], reject: true });
 
 const logout = rpc.declare({ object: 'blcu-portal', method: 'logout', params: [ 'interface' ], reject: true });
 const resume = rpc.declare({ object: 'blcu-portal', method: 'resume', params: [ 'interface' ], reject: true });
 
 async function sessionAction(paused, name) {
-	if (!paused && !window.confirm(_('退出此上联的校园网会话？自动认证将暂停，远程连接可能中断。')))
+	if (!paused && !window.confirm(name + ' · ' + _('退出此上联的校园网会话？自动认证将暂停，远程连接可能中断。')))
 		return null;
 	const result = await (paused ? resume(name) : logout(name));
 	if (!result.ok)
@@ -86,17 +86,6 @@ function infoTable() {
 	return E('table', { class: 'table blcu-info' });
 }
 
-function summaryRows(data) {
-	return rows([
-		[ _('认证状态'), data.message ],
-		[ _('当前接口'), data.interface ],
-		[ _('连接方式'), data.connection_mode === 'pool' ? _('账号池') : _('单接口') ],
-		[ _('自动重连'), data.paused ? _('已暂停') :
-			uci.get('blcu-portal', 'main', 'enabled') === '1' ? _('已启用') : _('未启用') ],
-		[ _('上次登录成功'), data.last_login ]
-	]);
-}
-
 function prefixKey(upstream, prefix) {
 	return [upstream.interface, prefix.class, prefix.prefix].join('|');
 }
@@ -119,6 +108,7 @@ function statusRows(data) {
 		[ _('IPv4 地址'), (data.ipv4 || []).join(', ') ],
 		[ _('IPv6 地址'), (data.ipv6 || []).join(', ') ],
 		[ _('认证服务器地址'), address ],
+		[ _('接入网关 IP 地址'), data.nas_ip ],
 		[ _('在线检测 TCP 端口'), endpoint.port || data.status_port ],
 		[ _('登录 TCP 端口'), data.login_port ]
 	]);
@@ -180,7 +170,7 @@ function accountRows(data, settings) {
 return view.extend({
 	load() {
 		return Promise.all([
-			status().catch(() => ({ message: _('暂时无法读取认证状态') })),
+			poolState().catch(() => ({})),
 			netmodel.getNetworks().catch(() => [])
 		]);
 	},
@@ -196,83 +186,196 @@ return view.extend({
 		section.tab('logs', _('日志'));
 		section.tab('settings', _('设置'));
 
-		if (window.location.pathname.includes('/admin/network/network/blcu-pool'))
-			section.selected_tab = 'pool';
-
-		const summary = infoTable();
-		const details = infoTable();
-		details.replaceChildren(...statusRows(current));
+		const links = E('div', { class: 'blcu-links' });
+		const overview = E('strong', { role: 'status' }, _('正在读取上联…'));
 		const feedback = E('p', { role: 'status', class: 'blcu-feedback' });
-		let checking = false;
-		let liveState = current;
-		const session = action(this, current.paused ? _('恢复认证') : _('退出登录'), async () => {
-			try {
-				const response = await sessionAction(liveState.paused, liveState.interface || '');
-				if (!response)
-					return;
-				feedback.textContent = response.message;
-				await refreshStatus();
-				await refreshAccount();
-			} catch (error) {
-				showError(error);
-			}
-		});
-		session.disabled = !current.paused && !current.ok;
-		const refreshStatus = async () => {
-			if (checking)
-				return;
-			checking = true;
-			try {
-				liveState = await status();
-				summary.replaceChildren(...summaryRows(liveState));
-				details.replaceChildren(...statusRows(liveState));
-				session.textContent = liveState.paused ? _('恢复认证') : _('退出登录');
-				session.disabled = !liveState.paused && !liveState.ok;
-			} catch (error) {
-				session.disabled = true;
-				summary.replaceChildren(...rows([[ _('认证状态'), _('查询失败，请重试') ]]));
-				details.replaceChildren();
-			} finally {
-				checking = false;
-			}
-		};
-		const refresh = action(this, _('刷新状态'), async () => {
-			await refreshStatus();
-			await refreshAccount();
-		});
-		const manual = action(this, _('单次认证'), async () => {
-			try {
-				const response = await login();
-				feedback.textContent = response.message || _('未知');
-				await refreshStatus();
-				await refreshAccount();
-			} catch (error) {
-				showError(error);
-			}
-		}, 'apply');
-
 		const usage = infoTable();
+		const accountTitle = E('h3', {}, _('校园网账户'));
 		const accountMessage = E('p', { role: 'status', class: 'blcu-feedback' });
-		let latestAccount = {};
+		let selected = '', latestAccount = {}, accountRequest = 0, revision = 0;
+		let liveLinks = [];
 		const renderAccount = () => {
 			const settings = uci.get('blcu-portal', 'main') || {};
 			usage.replaceChildren(...accountRows(latestAccount, settings));
 		};
-		const refreshAccount = async () => {
+		const refreshAccount = async (name = selected) => {
+			const id = ++accountRequest;
+			selected = name;
+			accountTitle.textContent = _('校园网账户') + (name ? ' · ' + name : '');
+			latestAccount = {};
+			usage.replaceChildren();
+			accountMessage.textContent = name ? _('正在读取账户…') : _('暂无可查询的在线账户');
+			if (!name)
+				return;
 			try {
-				latestAccount = await accountSummary();
+				let data = await accountSummary(name);
+				if (id !== accountRequest)
+					return;
+				const source = liveLinks.find(row => row.interface === name);
+				// The IPv6 Portal may authenticate successfully but omit billing data.
+				const alternate = source && source.account && liveLinks.find(row =>
+					row.interface !== name && row.account === source.account && row.ipv4 && row.ipv4.length);
+				if (data.message && alternate) {
+					const fallback = await accountSummary(alternate.interface);
+					if (id !== accountRequest)
+						return;
+					if (!fallback.message) {
+						data = fallback;
+						accountTitle.textContent = _('校园网账户') + ' · ' + name +
+							'（' + _('账户数据来自同账号的') + ' ' + alternate.interface + '）';
+					}
+				}
+				if (id !== accountRequest)
+					return;
+				latestAccount = data;
 				renderAccount();
-				accountMessage.textContent = latestAccount.message || '';
+				accountMessage.textContent = data.message || '';
 			} catch (error) {
-				latestAccount = {};
-				renderAccount();
-				accountMessage.textContent = _('账户信息查询失败');
+				if (id === accountRequest)
+					accountMessage.textContent = _('账户信息查询失败');
 			}
 		};
+		const pending = new Set();
+		const operate = async (data, authenticate) => {
+			const name = data.interface;
+			if (pending.has(name))
+				return;
+			pending.add(name);
+			try {
+				const result = authenticate ? await login(name) : await sessionAction(data.paused, name);
+				if (!result)
+					return;
+				feedback.textContent = name + ' · ' + result.message;
+				if (result.ok && !data.paused)
+					await new Promise(resolve => window.setTimeout(resolve, 2500));
+				await refreshStatus(true);
+			} catch (error) {
+				showError(error);
+			} finally {
+				pending.delete(name);
+			}
+		};
+		const renderLink = data => {
+			const name = data.interface;
+			const states = {
+				online: [ _('已认证'), '#90ee90' ], partial: [ _('部分在线'), '#ffda83' ],
+				mismatch: [ _('在线账号不符'), '#ffda83' ], offline: [ _('未认证'), '#f5a0a0' ],
+				disabled: [ _('已停用'), '#c6cbd2' ], unknown: [ _('待确认'), '#c6cbd2' ]
+			};
+			const [ label, color ] = states[data.state] || states.unknown;
+			const icon = /^(phy|wlan|wl)/.test(data.device || '') ? 'wifi' : 'ethernet';
+			const box = E('div', { class: 'ifacebox' }, [
+				E('div', { class: 'ifacebox-head', style: 'background-color:' + color + ';color:#243042' },
+					E('strong', {}, [ name ])),
+				E('div', { class: 'ifacebox-body' }, [
+					data.device ? E('img', { src: L.resource('icons/' + icon + '.svg'), alt: '', width: 30 }) : '',
+					E('div', {}, [ data.device || '—' ])
+				])
+			]);
+			const facts = E('div', { class: 'blcu-facts' });
+			const fact = (title, value) => facts.append(E('div', {}, [ E('strong', {}, title + '：'), String(value) ]));
+			fact(_('认证状态'), label);
+			if (data.message && (!data.ok || data.state === 'partial'))
+				facts.append(E('div', {}, [ data.message ]));
+			if (data.last_error)
+				fact(_('上次认证失败'), [ data.error_time, data.last_error ].filter(Boolean).join(' · '));
+			if (data.account)
+				fact(_('绑定账号'), data.account);
+			if (data.state !== 'disabled')
+				fact(_('自动认证'), data.paused ? _('已暂停') :
+					data.pooled || uci.get('blcu-portal', 'main', 'enabled') === '1' ? _('已启用') : _('未启用'));
+			for (const family of [ 'ipv4', 'ipv6' ])
+				if (data[family] && data[family].length)
+					fact(family === 'ipv4' ? 'IPv4' : 'IPv6', data[family].join(', '));
+			if (data.last_login)
+				fact(_('上次登录成功'), data.last_login);
+			const details = infoTable();
+			details.replaceChildren(...statusRows(data));
+			const more = E('details', {}, [ E('summary', {}, _('接口与认证服务器详情')), details ]);
+			more.open = expanded.has(name);
+			more.addEventListener('toggle', () => {
+				if (more.isConnected)
+					more.open ? expanded.add(name) : expanded.delete(name);
+			});
+			facts.append(more);
+			const auth = action(this, _('单次认证'), () => operate(data, true), 'apply');
+			auth.disabled = !!data.paused || !(data.paths || []).some(path => path.state === 'offline') ||
+				data.state === 'mismatch';
+			const exit = action(this, data.paused ? _('恢复认证') : _('退出登录'),
+				() => operate(data, false), data.paused ? 'action' : 'remove');
+			exit.disabled = data.state === 'disabled' || (!data.paused && !data.ok);
+			const account = action(this, _('账户详情'), async () => {
+				await refreshAccount(name);
+				if (selected === name)
+					accountTitle.scrollIntoView({ block: 'nearest' });
+			});
+			account.disabled = !data.ok;
+			return E('div', { class: 'blcu-link', role: 'group', 'aria-label': name }, [
+				box, facts, toolbar(auth, exit, account)
+			]);
+		};
+		const expanded = new Set();
+		const refreshStatus = async (reloadAccount = false, config = null) => {
+			const id = ++revision;
+			try {
+				const pool = config || await poolState();
+				const list = pool.enabled ? (pool.entries || []).map(entry => ({ ...entry, pooled: true })) : [];
+				if (!pool.exclusive && pool.fallback_interface)
+					list.unshift({ interface: pool.fallback_interface, enabled: true });
+				const results = await Promise.all(list.map(async entry => {
+					if (!entry.enabled)
+						return { ...entry, state: 'disabled' };
+					try {
+						const data = await status(entry.interface);
+						if (data.interface !== entry.interface)
+							return { ...entry, state: 'unknown', message: data.message || _('接口状态不匹配') };
+						return { ...entry, ...data };
+					} catch (error) {
+						return { ...entry, state: 'unknown', message: _('状态查询失败，请重试') };
+					}
+				}));
+				if (id !== revision)
+					return;
+				const online = results.filter(data => data.ok);
+				liveLinks = online;
+				overview.textContent = _('已认证') + ' ' + online.length + ' / ' + list.filter(row => row.enabled).length +
+					(pool.version ? ' · v' + pool.version : '');
+				links.replaceChildren(...results.map(renderLink));
+				if (!list.length)
+					links.append(E('p', {}, _('请在「账号池」添加上联绑定。')));
+				const preferred = online.find(row => row.interface === selected) ||
+					online.find(row => row.ipv4 && row.ipv4.length) || online[0];
+				const name = preferred ? preferred.interface : '';
+				if (reloadAccount || selected !== name)
+					await refreshAccount(name);
+			} catch (error) {
+				if (id !== revision)
+					return;
+				overview.textContent = _('读取上联失败，请刷新重试');
+				links.replaceChildren();
+				await refreshAccount('');
+			}
+		};
+		const refresh = action(this, _('刷新状态'), () => refreshStatus(true));
 
 		const layout = E('style', {}, `
 			.blcu-panel { width:100%; min-width:0 }
 			.blcu-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.5em; margin:.5em 0 }
+			.blcu-links .blcu-link { display:grid; grid-template-columns:minmax(8em,1fr) minmax(0,2fr) minmax(14em,1.25fr); gap:1em; align-items:center; padding:1em; border-bottom:1px solid rgba(128,128,128,.28) }
+			.blcu-links .blcu-link:nth-child(odd) { background:rgba(128,128,128,.065) }
+			.blcu-link .ifacebox { justify-self:center; text-align:center; min-width:8em; max-width:100%; overflow-wrap:anywhere; border-radius:.35em; overflow:hidden }
+			.blcu-link .ifacebox-head { padding:.25em .75em }
+			.blcu-link .ifacebox-body { padding:.6em }
+			.blcu-link .blcu-actions { justify-content:flex-end }
+			.blcu-facts { line-height:1.55; overflow-wrap:anywhere; min-width:0 }
+			.blcu-facts summary { cursor:pointer; margin-top:.25em }
+			@media (max-width:1050px) {
+				.blcu-links .blcu-link { grid-template-columns:9em minmax(0,1fr) }
+				.blcu-link .blcu-actions { grid-column:1/-1; justify-content:center }
+			}
+			@media (max-width:600px) {
+				.blcu-links .blcu-link { grid-template-columns:minmax(0,1fr); padding:.75em .25em }
+			}
 			.blcu-scroll { max-width:100%; overflow-x:auto }
 			.blcu-scroll .td { white-space:nowrap }
 			.blcu-info { width:100%; table-layout:fixed }
@@ -288,15 +391,9 @@ return view.extend({
 			.blcu-panel p:empty { display:none }
 		`);
 		const statusPanel = section.taboption('status', form.DummyValue, '_status', '');
-		statusPanel.renderWidget = () => {
-			summary.replaceChildren(...summaryRows(liveState));
-			renderAccount();
-			return E('div', { class: 'blcu-panel' }, [
-				layout, E('h3', {}, _('当前连接')), toolbar(refresh, manual, session), feedback, summary,
-				E('details', {}, [ E('summary', {}, _('接口与认证服务器详情')), details ]),
-				E('h3', {}, _('校园网账户')), accountMessage, usage
-			]);
-		};
+		statusPanel.renderWidget = () => E('div', { class: 'blcu-panel' }, [
+			layout, toolbar(overview, refresh), feedback, links, accountTitle, accountMessage, usage
+		]);
 
 		const names = availableNetworks.map(item => item.getName()).filter(name => name !== 'loopback');
 		const existing = current.fallback_interface || current.interface;
@@ -347,7 +444,7 @@ return view.extend({
 		ip.datatype = 'ipaddr("nomask")';
 
 		const addressMode = section.taboption('connections', form.ListValue, 'address_mode', _('连接模式'),
-			_('双栈使用同一个账号和接口。客户端分别检查 IPv4 和 IPv6。'));
+			_('双栈会在每条上联分别检查 IPv4 和 IPv6。两个地址族使用不同端口时，可在账号池中分别绑定。'));
 		addressMode.value('auto', _('自动（沿用现有地址族选择）'));
 		addressMode.value('ipv4', _('仅 IPv4'));
 		addressMode.value('ipv6', _('仅 IPv6'));
@@ -361,6 +458,12 @@ return view.extend({
 		ipv6.depends('address_mode', 'dual');
 		ipv6.depends('address_mode', 'ipv6');
 
+		const checkDuplicates = section.taboption('pool', form.Flag, 'check_duplicate_accounts',
+			_('检测同一账号重复绑定'),
+			_('关闭并保存应用后，同一账号可分别绑定 IPv4 和 IPv6 上联。每条上联需使用独立设备和 MAC。'));
+		checkDuplicates.default = '1';
+		checkDuplicates.rmempty = false;
+
 		const poolTable = E('table', { class: 'table' });
 		const poolFeedback = E('p', { role: 'status' });
 		const interfaces = E('select', { class: 'cbi-input-select', 'aria-label': _('独立上联接口') }, [
@@ -372,10 +475,14 @@ return view.extend({
 			autocomplete: 'off', placeholder: _('校园网账号') });
 		const poolPassword = E('input', { type: 'password', class: 'cbi-input-text', 'aria-label': _('账号池密码'),
 			autocomplete: 'new-password', placeholder: _('新建账号时填写密码') });
+		const poolServer = E('input', { type: 'text', class: 'cbi-input-text', autocomplete: 'off',
+			'aria-label': _('认证服务器 IP 地址'), placeholder: _('留空沿用全局设置') });
+		const poolNas = E('input', { type: 'text', class: 'cbi-input-text', autocomplete: 'off',
+			'aria-label': _('接入网关 IP 地址'), placeholder: _('可选，登录跳转页的 nas-ip') });
 		const poolEnabled = E('input', { type: 'checkbox' });
 		poolEnabled.checked = true;
 
-		let poolMode = current.connection_mode === 'pool';
+		let poolMode = !!current.exclusive;
 		const reuseMain = E('input', { type: 'checkbox' });
 		const reuseLabel = E('label', {}, [ reuseMain, ' ', _('沿用主连接账号') ]);
 		const updateReuse = () => {
@@ -393,6 +500,8 @@ return view.extend({
 			interfaces.value = '';
 			interfaces.disabled = false;
 			poolUser.value = '';
+			poolServer.value = '';
+			poolNas.value = '';
 			poolPassword.value = '';
 			poolEnabled.checked = true;
 			reuseMain.checked = false;
@@ -405,7 +514,11 @@ return view.extend({
 		const openEditor = editing => {
 			ui.showModal(editing ? _('编辑账号绑定') : _('添加账号绑定'), [
 				E('div', { class: 'blcu-editor' }, [
-					field(_('上联接口'), interfaces), field(_('校园网账号'), poolUser),
+					field(_('上联接口'), interfaces),
+					field(_('认证服务器 IP 地址'), poolServer),
+					E('p', {}, _('填写 IPv4 或 IPv6 地址后，此接口使用对应地址族认证。留空沿用全局地址和连接模式。')),
+					field(_('接入网关 IP 地址'), poolNas),
+					field(_('校园网账号'), poolUser),
 					field(_('密码'), poolPassword), E('div', {}, reuseLabel),
 					E('label', {}, [ poolEnabled, ' ', _('启用此绑定') ]),
 					E('p', {}, editing ? _('密码留空可保留原密码。保存后立即生效。') : _('保存后立即生效。'))
@@ -414,15 +527,15 @@ return view.extend({
 			]);
 			(editing ? poolUser : interfaces).focus();
 		};
-		const refreshPool = async () => {
+		const refreshPool = async (initial = null) => {
 			try {
-				const response = await poolState();
+				const response = initial && Array.isArray(initial.entries) ? initial : await poolState();
 				const list = response.entries || [];
 				poolMode = response.exclusive;
 				updateReuse();
 				poolTable.replaceChildren(
 					E('tr', { class: 'tr table-titles' }, [
-						_('接口'), _('校园网账号'), _('设备'), _('认证状态'), _('操作')
+						_('接口'), _('校园网账号'), _('认证服务器'), _('设备'), _('认证状态'), _('操作')
 					].map(label => E('th', { class: 'th', scope: 'col' }, label))),
 					...list.map(entry => {
 						const state = entry.status || {};
@@ -432,6 +545,7 @@ return view.extend({
 								if (response) {
 									ui.addNotification(null, E('p', {}, [ response.message ]), 'info');
 									await refreshPool();
+									await refreshStatus(true);
 								}
 							} catch (error) {
 								showError(error);
@@ -445,6 +559,8 @@ return view.extend({
 								interfaces.value = entry.interface;
 								interfaces.disabled = true;
 								poolUser.value = entry.account;
+								poolServer.value = entry.server_ip || '';
+								poolNas.value = entry.nas_ip || '';
 								poolPassword.value = '';
 								poolEnabled.checked = entry.enabled;
 								reuseMain.checked = false;
@@ -459,10 +575,11 @@ return view.extend({
 									throw new Error(result.message);
 								resetPool();
 								await refreshPool();
+								await refreshStatus(true);
 							}, 'remove')
 						);
 						return E('tr', { class: 'tr' }, [
-							entry.interface, entry.account, state.device || '—', entry.paused ? _('已暂停') : state.message || '—', buttons
+							entry.interface, entry.account, entry.server_ip || _('沿用全局'), state.device || '—', entry.paused ? _('已暂停') : state.message || '—', buttons
 						].map(value => E('td', { class: 'td' }, [ value ])));
 					})
 				);
@@ -478,11 +595,12 @@ return view.extend({
 				if (!interfaces.value)
 					throw new Error(_('请选择独立上联接口'));
 				const result = await poolSave(interfaces.value, reuseMain.checked ? ':main-credentials' : poolUser.value.trim(),
-					poolPassword.value, poolEnabled.checked ? '1' : '0');
+					poolPassword.value, poolEnabled.checked ? '1' : '0', poolServer.value.trim(), poolNas.value.trim());
 				if (!result.ok)
 					throw new Error(result.message);
 				closeEditor();
 				await refreshPool();
+				await refreshStatus(true);
 			} catch (error) {
 				showError(error);
 			}
@@ -716,11 +834,12 @@ return view.extend({
 		});
 		panel(section, 'settings', '_update', '', toolbar(check), updateInfo);
 
-		poll.add(() => summary.getClientRects().length ? refreshStatus() : null, 30);
+		poll.add(() => poolTable.getClientRects().length ? refreshPool() : null, 30);
+		poll.add(() => links.getClientRects().length ? refreshStatus() : null, 30);
 		return map.render().then(node => {
-			refreshAccount();
+			refreshStatus(true, current.entries ? current : null);
 			refreshLogs();
-			refreshPool();
+			refreshPool(current);
 			refreshIPv6();
 			updateState().then(renderUpdate).catch(() => renderUpdate({ message: _('无法读取更新状态') }));
 			return node;

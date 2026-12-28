@@ -24,7 +24,7 @@ SECRETS = Path("/etc/blcu-portal/credentials.json")
 LAST_LOGIN = SECRETS.parent / "last-login.json"
 EVENT_LOG = SECRETS.parent / "authentication-log.json"
 UPDATE_STATE = Path("/tmp/blcu-portal-update.json")
-VERSION = "0.5.2"
+VERSION = "0.5.5"
 PAUSED = SECRETS.parent / "paused"
 AUTH_LOCK = Path("/var/lock/blcu-portal.lock")
 POOL = SECRETS.parent / "accounts.json"
@@ -220,6 +220,7 @@ def rejection_reason(response):
         return "Portal 要求在浏览器中完成身份验证"
     message = str(response.get("msg") or response.get("message") or "").lower()
     for keywords, reason in [
+        (("portal协议认证出现异常",), "Portal 协议认证出现异常"),
         (("密码", "password"), "校园网账号或密码未通过验证"),
         (("欠费", "余额不足", "逾期"), "校园网账户余额或有效期异常"),
         (("同时在线", "终端数", "在线数量"), "校园网在线终端数已达限制"),
@@ -230,9 +231,14 @@ def rejection_reason(response):
     return "Portal 拒绝认证，请在校园网登录页查看详情"
 
 
+def history_path(interface):
+    return LAST_LOGIN.with_name(f"last-login-{interface}.json")
+
+
 def saved_login(interface, server_ip):
     try:
-        previous = json.loads(LAST_LOGIN.read_text(encoding="utf-8"))
+        path = history_path(interface)
+        previous = json.loads((path if path.exists() else LAST_LOGIN).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
     if previous.get("interface") == interface and previous.get("server_ip") == str(server_ip or ""):
@@ -246,7 +252,7 @@ def observe_login(wan, server_ip, state, *, confirmed=False):
     if confirmed and not current:
         current = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if current and current != previous:
-        write_private_json(LAST_LOGIN, {
+        write_private_json(history_path(wan["name"]), {
             "interface": wan["name"], "server_ip": str(server_ip or ""), "time": current
         })
     return current or previous
@@ -285,15 +291,24 @@ def write_private_json(path, data):
             temp.unlink(missing_ok=True)
 
 
+def portal_addresses(wan, source, nas_ip, dual=False):
+    # Dr.COM maps the redirect's userip to wlan_user_ip, including IPv6.
+    if ipaddress.ip_address(source).version == 6:
+        if nas_ip:
+            return source, ""
+        return next(iter(wan["addresses"][4]), ""), source
+    return source, next(iter(wan["addresses"][6]), "") if dual else ""
+
+
 def login(wan, server_ip, state, *, dual=False, credentials=None):
     source = state["endpoint"]["source"]
     family = ipaddress.ip_address(source).version
-    ipv4 = source if family == 4 else next(iter(wan["addresses"][4]), "")
-    ipv6 = source if family == 6 else (next(iter(wan["addresses"][6]), "") if dual else "")
+    nas_ip = (credentials or {}).get("nas_ip", "")
+    user_ip, ipv6 = portal_addresses(wan, source, nas_ip, dual)
     mac = state["portal_mac"] or wan["mac"] or "000000000000"
     config, config_connection = request(
         wan["device"], server_ip, API + "/page/loadConfig", "4.X",
-        {"wlan_user_ip": base64.b64encode(ipv4.encode()).decode(),
+        {"wlan_user_ip": base64.b64encode(user_ip.encode()).decode(),
          "wlan_user_ipv6": base64.b64encode(ipv6.encode()).decode(),
          "wlan_vlan_id": "1"}, family=family,
     )
@@ -319,8 +334,8 @@ def login(wan, server_ip, state, *, dual=False, credentials=None):
         response, _ = request(
             wan["device"], server_ip, API + "/login", "4.1.3",
             {"login_method": "1", "user_account": account, "user_password": password,
-             "wlan_user_ip": ipv4, "wlan_user_ipv6": ipv6, "wlan_user_mac": mac.replace(":", ""),
-             "wlan_ac_ip": "", "wlan_ac_name": "", "terminal_type": "1",
+             "wlan_user_ip": user_ip, "wlan_user_ipv6": ipv6, "wlan_user_mac": mac.replace(":", ""),
+             "wlan_ac_ip": nas_ip, "wlan_ac_name": "", "terminal_type": "1",
              "lang": "zh-cn"}, family=family,
         )
     except (Retry, ValueError, subprocess.TimeoutExpired) as failure:
@@ -331,7 +346,7 @@ def login(wan, server_ip, state, *, dual=False, credentials=None):
     print("Portal 已接受登录，正在等待在线状态", flush=True)
 
 
-def snapshot(interface, server_ip, address_mode="auto", server_ipv6=None):
+def snapshot(interface, server_ip, address_mode="auto", server_ipv6=None, *, expected=None):
     result = {"ok": False, "state": "unknown", "interface": interface,
               "server_ip": str(server_ip or ""), "status_port": 443, "login_port": 802,
               "last_login": saved_login(interface, server_ip), "paths": [], "version": VERSION, "paused": is_paused(interface)}
@@ -346,12 +361,21 @@ def snapshot(interface, server_ip, address_mode="auto", server_ipv6=None):
         ] + [{"family": version, "state": "unknown", "message": error}
              for version, error in failures.items()], key=lambda path: path["family"])
         online = next((state for state in states if state["online"]), None)
+        if expected and any(path["online"] and str(path.get("account") or "").strip() != expected
+                            for path in states):
+            result.update(state="mismatch", message="在线账号与绑定账号不一致")
+            return result
         if online:
             state = "partial" if failures or any(not path["online"] for path in states) else "online"
             result.update(ok=True, state=state, endpoint=online["endpoint"],
                           last_login=observe_login(wan, server_ip, online))
         elif states:
             result.update(state="offline", endpoint=states[0]["endpoint"])
+            recent = next((event for event in reversed(read_events())
+                           if event.get("interface") == interface and event.get("event") in
+                           {"attempt", "success", "failed", "logout", "unconfirmed"}), {})
+            if recent.get("event") in {"failed", "unconfirmed"}:
+                result.update(last_error=recent.get("reason"), error_time=recent.get("time"))
         result["message"] = {
             "online": "校园网 WAN 已认证",
             "partial": "已确认部分地址族在线",
@@ -385,7 +409,7 @@ def clear_pause(interface):
     (PAUSED / interface).unlink(missing_ok=True)
 
 
-def logout_current(interface, server_ip, address_mode, server_ipv6, expected=None):
+def logout_current(interface, server_ip, address_mode, server_ipv6, expected=None, nas_ip=""):
     with AUTH_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         wan = read_interface(interface)
@@ -408,10 +432,9 @@ def logout_current(interface, server_ip, address_mode, server_ipv6, expected=Non
             if expected and str(fresh.get("account") or "").strip() != expected:
                 raise Stop("当前在线账号与账号池设置不一致")
             source = fresh["endpoint"]["source"]
-            ipv4 = source if family == 4 else next(iter(wan["addresses"][4]), "")
-            ipv6 = source if family == 6 else ""
+            user_ip, ipv6 = portal_addresses(wan, source, nas_ip)
             config, peer = request(wan["device"], target, API + "/page/loadConfig", "4.X",
-                                   {"wlan_user_ip": base64.b64encode(ipv4.encode()).decode(),
+                                   {"wlan_user_ip": base64.b64encode(user_ip.encode()).decode(),
                                     "wlan_user_ipv6": base64.b64encode(ipv6.encode()).decode(),
                                     "wlan_vlan_id": "1"}, family=family)
             settings = config.get("data") or {}
@@ -424,8 +447,8 @@ def logout_current(interface, server_ip, address_mode, server_ipv6, expected=Non
                 wan["device"], target, API + "/logout", "4.1.3",
                 {"login_method": "1", "user_account": "drcom", "user_password": "123",
                  "ac_logout": ac_logout, "register_mode": settings.get("register_mode") or "0",
-                 "wlan_user_ip": ipv4, "wlan_user_ipv6": ipv6, "wlan_vlan_id": "1",
-                 "wlan_user_mac": mac.replace(":", ""), "wlan_ac_ip": "", "wlan_ac_name": ""},
+                 "wlan_user_ip": user_ip, "wlan_user_ipv6": ipv6, "wlan_vlan_id": "1",
+                 "wlan_user_mac": mac.replace(":", ""), "wlan_ac_ip": nas_ip, "wlan_ac_name": ""},
                 family=family,
             )
             if str(result.get("result")) not in {"1", "ok"} and check_status(wan, target, family)["online"]:
@@ -468,7 +491,7 @@ def attempt_login(wan, server_ip, session, address_mode, credentials=None):
         return confirmed
 
 
-def run(mode, interface, server_ip, interval, threshold, address_mode="auto", server_ipv6=None):
+def run(mode, interface, server_ip, interval, threshold, address_mode="auto", server_ipv6=None, credentials=None):
     if mode == "status":
         result = snapshot(interface, server_ip, address_mode, server_ipv6)
         print(result["message"])
@@ -495,6 +518,9 @@ def run(mode, interface, server_ip, interval, threshold, address_mode="auto", se
             offline = [state for state in states if not state["online"]]
             if not states:
                 raise Retry("；".join(f"IPv{family}：{error}" for family, error in failures.items()))
+            if credentials and any(str(path.get("account") or "").strip() != credentials["account"]
+                                   for path in online):
+                raise Stop("在线账号与绑定账号不一致")
             if online:
                 observe_login(wan, server_ip, online[0])
                 offline_count = 0
@@ -505,7 +531,8 @@ def run(mode, interface, server_ip, interval, threshold, address_mode="auto", se
                 message = "校园网 WAN 未认证"
             should_login = offline and (mode == "login" or (not online and offline_count >= threshold))
             if should_login and not is_paused(interface) and not blocked and time.monotonic() >= next_login:
-                confirmed = attempt_login(wan, server_ip, offline[0], address_mode)
+                session = dict(offline[0], portal_mac=None) if credentials else offline[0]
+                confirmed = attempt_login(wan, server_ip, session, address_mode, credentials=credentials)
                 next_login = time.monotonic() + 300
                 if confirmed:
                     message = "校园网 WAN 已认证"
@@ -592,6 +619,17 @@ def read_mapping(path):
     return value if isinstance(value, dict) else {}
 
 
+def check_duplicate_accounts():
+    return os.environ.get("BLCU_CHECK_DUPLICATES", "1") != "0"
+
+
+def pool_connection(entry, server_ip, address_mode, server_ipv6):
+    # An interface override selects both the endpoint and its address family.
+    if entry.get("server_ip"):
+        return ipaddress.ip_address(entry["server_ip"]), "auto", None
+    return server_ip, address_mode, server_ipv6
+
+
 def edit_pool(primary, payload, *, remove=False):
     interface = payload.get("interface", "")
     if not isinstance(interface, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", interface):
@@ -611,12 +649,24 @@ def edit_pool(primary, payload, *, remove=False):
             if not password and account == previous.get("account"):
                 password = previous.get("password")
             validate_credentials(account, password)
+            override = payload.get("server_ip", previous.get("server_ip", ""))
+            if not isinstance(override, str):
+                raise Stop("认证服务器 IP 地址无效")
+            override = override.strip()
+            if override and ("%" in override or parse_address(override) is None):
+                raise Stop("请输入有效的 IPv4 或 IPv6 认证服务器地址")
+            nas_ip = payload.get("nas_ip", previous.get("nas_ip", ""))
+            if not isinstance(nas_ip, str):
+                raise Stop("接入网关 IP 地址无效")
+            nas_ip = nas_ip.strip()
+            if nas_ip and ("%" in nas_ip or parse_address(nas_ip) is None):
+                raise Stop("请输入有效的 IPv4 或 IPv6 接入网关地址")
             existing = [row["account"] for name, row in accounts.items() if name != interface]
             main_account = read_mapping(SECRETS).get("account") if primary else None
             if main_account:
                 existing.append(main_account)
-            if any(value.casefold() == account.casefold() for value in existing):
-                raise Stop("这个账号已绑定其他连接")
+            if check_duplicate_accounts() and any(value.casefold() == account.casefold() for value in existing):
+                raise Stop("这个账号已绑定其他连接。若需跨接口使用，请关闭「检测同一账号重复绑定」并保存应用。")
             result = subprocess.run(["ubus", "list", "network.interface." + interface],
                                     capture_output=True, timeout=4, check=False)
             if result.returncode or not result.stdout.strip():
@@ -624,6 +674,10 @@ def edit_pool(primary, payload, *, remove=False):
             accounts[interface] = {
                 "account": account, "password": password, "enabled": payload.get("enabled") == "1"
             }
+            if nas_ip:
+                accounts[interface]["nas_ip"] = str(ipaddress.ip_address(nas_ip))
+            if override:
+                accounts[interface]["server_ip"] = str(ipaddress.ip_address(override))
         write_private_json(POOL, accounts)
 
 
@@ -632,6 +686,7 @@ def pool_rows():
     current = read_mapping(POOL_STATUS)
     return [
         {"interface": name, "account": entry["account"], "enabled": entry["enabled"],
+         "server_ip": entry.get("server_ip", ""), "nas_ip": entry.get("nas_ip", ""),
          "paused": is_paused(name), "status": current.get(name, {"message": "等待检查"}) if entry["enabled"] else
          {"state": "disabled", "message": "已停用"}}
         for name, entry in read_mapping(POOL).items()
@@ -667,7 +722,7 @@ def pool_probe(primary, entries):
             statuses[name] = {"state": "disabled", "message": "已停用"}
             continue
         try:
-            if name == primary or entry["account"].casefold() in used_accounts:
+            if name == primary or (check_duplicate_accounts() and entry["account"].casefold() in used_accounts):
                 raise Stop("接口或账号已绑定其他连接")
             wan = read_interface(name)
             device, mac = identify_uplink(wan)
@@ -702,7 +757,8 @@ def pool_cycle(primary, server_ip, address_mode, server_ipv6, threshold, previou
             blocked = saved.get("blocked", False)
         status = {"device": wan["device"], "mac": wan["mac"]}
         try:
-            paths, failures = check_connection(wan, server_ip, address_mode, server_ipv6)
+            target, mode, target6 = pool_connection(entry, server_ip, address_mode, server_ipv6)
+            paths, failures = check_connection(wan, target, mode, target6)
             if not paths:
                 raise Retry(next(iter(failures.values()), "暂未读取校园网状态"))
             online = next((path for path in paths if path["online"]), None)
@@ -710,7 +766,7 @@ def pool_cycle(primary, server_ip, address_mode, server_ipv6, threshold, previou
                 active = str(online.get("account") or "").strip()
                 if active != entry["account"]:
                     raise Stop("该上联的在线账号与账号池设置不一致")
-                observe_login(wan, server_ip, online)
+                observe_login(wan, target, online)
                 status.update(state="online", message="已认证")
                 count, blocked = 0, False
             else:
@@ -723,7 +779,7 @@ def pool_cycle(primary, server_ip, address_mode, server_ipv6, threshold, previou
                 elif count >= threshold and time.monotonic() >= next_due:
                     session = dict(paths[0], portal_mac=None)
                     next_due = time.monotonic() + 300
-                    if attempt_login(wan, server_ip, session, address_mode, credentials=entry):
+                    if attempt_login(wan, target, session, mode, credentials=entry):
                         status.update(state="online", message="已认证")
                         count = 0
         except Stop as failure:
@@ -884,17 +940,24 @@ def ipv6_upstreams(primary, exclusive):
 def selected_pool_member():
     entries = {name: row for name, row in read_mapping(POOL).items() if row["enabled"]}
     current = read_mapping(POOL_STATUS)
-    selected = next((name for name in entries if current.get(name, {}).get("state") == "online"), None)
-    selected = selected or next(iter(entries), None)
+    # A cached online result may outlive its network interface.
+    if len(entries) > 1:
+        for name in sorted(entries, key=lambda key: current.get(key, {}).get("state") != "online"):
+            try:
+                read_interface(name)
+            except (Retry, ValueError, OSError, subprocess.TimeoutExpired):
+                continue
+            return name, entries[name]
+    selected = next(iter(entries), None)
     return selected, entries.get(selected)
 
 
 def configured_status(interface, server_ip, address_mode, server_ipv6, exclusive):
     if not exclusive:
         return snapshot(interface, server_ip, address_mode, server_ipv6)
-    member, _ = selected_pool_member()
+    member, entry = selected_pool_member()
     if member:
-        status = snapshot(member, server_ip, address_mode, server_ipv6)
+        status = snapshot(member, *pool_connection(entry, server_ip, address_mode, server_ipv6))
     else:
         status = {"ok": False, "state": "unknown", "message": "账号池还没有启用的上联", "version": VERSION}
     return {**status, "connection_mode": "pool", "fallback_interface": interface}
@@ -903,32 +966,54 @@ def configured_status(interface, server_ip, address_mode, server_ipv6, exclusive
 def serve_rpc(mode, interface, server_ip, address_mode, server_ipv6, update_source,
               pool_enabled, uplink_mode):
     exclusive = uplink_mode == "pool"
-    if mode in {"rpc-logout", "rpc-resume"}:
+    if mode in {"rpc-status", "rpc-account", "rpc-login", "rpc-logout", "rpc-resume"}:
         try:
-            payload = json.load(sys.stdin)
-            target = payload.get("interface") or (selected_pool_member()[0] if exclusive else interface)
-            args = ["--interface", target] if isinstance(target, str) else []
-            if not args or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", target):
+            payload = json.loads(sys.stdin.read() or "{}")
+            target = payload.get("interface")
+            if target is None or target == "":
+                if mode == "rpc-status":
+                    print(json.dumps(configured_status(interface, server_ip, address_mode, server_ipv6, exclusive)))
+                    return 0
+                if exclusive and mode != "rpc-account":
+                    raise Stop("请选择要操作的账号池接口")
+                target = selected_pool_member()[0] if exclusive else interface
+            if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", target):
                 raise Stop("未选择有效的校园网上联")
-            pooled = exclusive or target != interface
-            if pooled and (not pool_enabled or target not in read_mapping(POOL)):
-                raise Stop("该接口未加入当前账号池")
-            if mode == "rpc-resume":
+            entry = None
+            if exclusive or target != interface:
+                entries = read_mapping(POOL)
+                entry = entries.get(target)
+                if not pool_enabled or not entry or not entry.get("enabled"):
+                    raise Stop("该接口未加入当前账号池或已停用")
+                if mode in {"rpc-login", "rpc-logout"}:
+                    candidates, rejected = pool_probe(None if exclusive else interface, entries)
+                    if target not in candidates:
+                        raise Stop(rejected[target]["message"])
+                server_ip, address_mode, server_ipv6 = pool_connection(entry, server_ip, address_mode, server_ipv6)
+            if mode == "rpc-status":
+                result = snapshot(target, server_ip, address_mode, server_ipv6,
+                                  expected=entry["account"] if entry else None)
+            elif mode == "rpc-account":
+                result = account_summary(target, server_ip, address_mode, server_ipv6, credentials=entry)
+            elif mode == "rpc-resume":
                 clear_pause(target)
-                print(json.dumps({"ok": True, "message": "已恢复该接口的自动认证"}))
-                return 0
-            args += ["--address-mode", address_mode, "--server-ip", str(server_ip or ""),
-                     "--server-ipv6", str(server_ipv6 or "")]
-            if pooled:
-                args.append("--pool-member")
-            subprocess.Popen([sys.executable, "/usr/bin/blcu-portal", "logout", *args],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-        except (Stop, OSError, ValueError, AttributeError) as failure:
-            print(json.dumps({"ok": False, "message": str(failure) if isinstance(failure, Stop)
-                              else "无法执行此操作"}))
-        else:
-            print(json.dumps({"ok": True, "message": "已请求退出登录，请刷新状态或查看日志"}))
+                result = {"ok": True, "message": "已解除该接口的认证暂停"}
+            else:
+                if mode == "rpc-login" and is_paused(target):
+                    raise Stop("请先恢复该接口的认证")
+                operation = mode[4:]
+                args = ["--interface", target, "--address-mode", address_mode,
+                        "--server-ip", str(server_ip or ""), "--server-ipv6", str(server_ipv6 or "")]
+                if entry:
+                    args.append("--pool-member")
+                subprocess.Popen([sys.executable, "/usr/bin/blcu-portal", operation, *args],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                label = "单次认证" if operation == "login" else "退出登录"
+                result = {"ok": True, "message": f"已请求{label}，请稍后查看状态或日志"}
+        except (Stop, OSError, ValueError, AttributeError, subprocess.TimeoutExpired) as failure:
+            result = {"ok": False, "message": str(failure) if isinstance(failure, Stop) else "无法执行此操作"}
+        print(json.dumps(result))
         return 0
     if mode == "rpc-credentials":
         try:
@@ -960,7 +1045,7 @@ def serve_rpc(mode, interface, server_ip, address_mode, server_ipv6, update_sour
         if not pool_enabled:
             for entry in entries:
                 entry["status"] = {"state": "disabled", "message": "账号池未启用"}
-        print(json.dumps({"entries": entries, "enabled": pool_enabled, "exclusive": exclusive,
+        print(json.dumps({"entries": entries, "version": VERSION, "enabled": pool_enabled, "exclusive": exclusive,
                           "fallback_interface": interface}))
         return 0
     if mode == "rpc-ipv6":
@@ -979,36 +1064,6 @@ def serve_rpc(mode, interface, server_ip, address_mode, server_ipv6, update_sour
     if mode == "rpc-check-update":
         print(json.dumps(check_update(update_source)))
         return 0
-    if mode == "rpc-account":
-        if exclusive:
-            member, credentials = selected_pool_member()
-            account = (account_summary(member, server_ip, address_mode, server_ipv6, credentials)
-                       if member else {"message": "账号池还没有启用的上联"})
-        else:
-            account = account_summary(interface, server_ip, address_mode, server_ipv6)
-        print(json.dumps(account))
-        return 0
-    if mode == "rpc-status":
-        print(json.dumps(configured_status(interface, server_ip, address_mode, server_ipv6, exclusive)))
-        return 0
-    if exclusive:
-        print(json.dumps({"message": "账号池自动检测各条已启用上联，请在连接页查看状态。"}))
-        return 0
-
-    command = [sys.executable, "/usr/bin/blcu-portal", "login", "--interface", interface,
-               "--address-mode", address_mode]
-    if server_ip:
-        command += ["--server-ip", str(server_ip)]
-    if server_ipv6:
-        command += ["--server-ipv6", str(server_ipv6)]
-    # rpcd has a short request deadline; the client owns locking and logging.
-    subprocess.Popen(
-        ["/bin/sh", "-c", '"$@" 2>&1 | logger -t blcu-portal', "blcu-portal", *command],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    print(json.dumps({"ok": True, "message": "已请求单次认证，请稍后刷新状态或查看系统日志。"}))
-    return 0
 
 
 def main():
@@ -1044,14 +1099,16 @@ def main():
         if args.mode.startswith("rpc-"):
             return serve_rpc(args.mode, args.interface, server_ip, args.address_mode,
                              server_ipv6, args.update_source,
-                             args.uplink_mode == "pool" or args.pool_enabled == "1",
+                             args.uplink_mode == "pool" or (args.uplink_mode == "legacy" and args.pool_enabled == "1"),
                              args.uplink_mode)
         if args.mode == "logout":
             try:
-                expected = read_mapping(POOL).get(args.interface, {}).get("account") if args.pool_member else None
-                if args.pool_member and not expected:
+                entry = read_mapping(POOL).get(args.interface, {}) if args.pool_member else {}
+                expected = entry.get("account")
+                if args.pool_member and (not expected or not entry.get("enabled")):
                     raise Stop("该接口没有账号池绑定")
-                logout_current(args.interface, server_ip, args.address_mode, server_ipv6, expected)
+                logout_current(args.interface, server_ip, args.address_mode, server_ipv6, expected,
+                               nas_ip=entry.get("nas_ip", ""))
             except (Stop, Retry, ValueError, OSError, subprocess.TimeoutExpired) as failure:
                 reason = str(failure) if isinstance(failure, (Stop, Retry)) else "注销请求异常或超时"
                 authentication_event(args.interface, "logout_failed", reason)
@@ -1069,8 +1126,13 @@ def main():
         if args.mode == "configure":
             configure()
             return 0
+        credentials = None
+        if args.mode == "login" and args.pool_member:
+            credentials = read_mapping(POOL).get(args.interface)
+            if not credentials or not credentials.get("enabled"):
+                raise Stop("该接口没有启用的账号池绑定")
         return run(args.mode, args.interface, server_ip, args.interval, args.threshold,
-                   args.address_mode, server_ipv6)
+                   args.address_mode, server_ipv6, credentials=credentials)
     except (Stop, OSError) as failure:
         print(str(failure) if isinstance(failure, Stop) else "无法读取本地配置或运行依赖")
         return 3

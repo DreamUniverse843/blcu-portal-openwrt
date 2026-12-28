@@ -167,6 +167,61 @@ class PortalTest(unittest.TestCase):
                 client.edit_pool("wwan", {"interface": "wwan2"}, remove=True)
                 self.assertEqual(client.pool_rows(), [])
 
+    def test_same_account_on_separate_uplinks(self):
+        links = {
+            "wan4": {**self.wan, "device": "eth4", "mac": "02:00:00:00:00:04"},
+            "wan6": {**self.wan, "device": "eth6", "mac": "02:00:00:00:00:06"},
+        }
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(client, "POOL", Path(folder) / "accounts.json"),
+              patch.object(client, "read_interface", side_effect=links.__getitem__),
+              patch.object(client.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"interface")),
+              patch.dict(client.os.environ, {"BLCU_CHECK_DUPLICATES": "0"})):
+            for name in links:
+                client.edit_pool(None, {"interface": name, "account": "student",
+                                        "password": "example", "enabled": "1"})
+            entries = client.read_mapping(client.POOL)
+            self.assertEqual(set(client.pool_probe(None, entries)[0]), set(links))
+            client.os.environ["BLCU_CHECK_DUPLICATES"] = "1"
+            self.assertEqual(len(client.pool_probe(None, entries)[0]), 1)
+            client.os.environ["BLCU_CHECK_DUPLICATES"] = "0"
+            links["wan6"]["mac"] = links["wan4"]["mac"]
+            self.assertEqual(len(client.pool_probe(None, entries)[0]), 1)
+
+    def test_pool_prefers_live_interface_over_stale_online_status(self):
+        entries = {"wwan6": {"enabled": True}, "wwan4": {"enabled": True, "server_ip": "192.0.2.3"}}
+        current = {"wwan6": {"state": "online"}, "wwan4": {"state": "unknown"}}
+        with (patch.object(client, "read_mapping", side_effect=[entries, current]),
+              patch.object(client, "read_interface", side_effect=[client.Retry("down"), self.wan]),
+              patch.object(client, "snapshot", return_value={"interface": "wwan4"}) as snapshot):
+            result = client.configured_status("wwan", None, "dual", None, True)
+        self.assertEqual(result["interface"], "wwan4")
+        snapshot.assert_called_once_with("wwan4", ipaddress.ip_address("192.0.2.3"), "auto", None)
+
+    def test_pool_server_override_roundtrip(self):
+        default = (ipaddress.ip_address("192.0.2.3"), "dual", ipaddress.ip_address("2001:db8::3"))
+        binding = {"interface": "wwan6", "account": "student", "password": "test",
+                   "enabled": "1", "server_ip": "2001:db8::4", "nas_ip": "192.0.2.9"}
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(client, "POOL", Path(folder) / "accounts.json"),
+              patch.object(client.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"interface"))):
+            client.edit_pool(None, binding)
+            update = {"interface": "wwan6", "enabled": "1"}
+            client.edit_pool(None, update)
+            entry = client.pool_rows()[0]
+            self.assertEqual(entry["server_ip"], "2001:db8::4")
+            self.assertEqual(entry["nas_ip"], "192.0.2.9")
+            with self.assertRaises(client.Stop):
+                client.edit_pool(None, dict(update, nas_ip="invalid"))
+            self.assertEqual(client.pool_connection(entry, *default),
+                             (ipaddress.ip_address("2001:db8::4"), "auto", None))
+            with self.assertRaises(client.Stop):
+                client.edit_pool(None, dict(update, server_ip="bad-address"))
+            self.assertEqual(client.pool_rows()[0], entry)
+            client.edit_pool(None, dict(update, server_ip=""))
+            self.assertEqual(client.pool_connection(client.pool_rows()[0], *default), default)
+            self.assertEqual(client.read_mapping(client.POOL)["wwan6"]["password"], "test")
+
     def test_pool_rejects_virtual_or_duplicate_devices(self):
         physical = {**self.wan, "name": "wwan2", "device": "phy2-sta0", "mac": "02:00:00:00:00:02"}
         duplicate = {**physical, "name": "wwan3"}
@@ -239,6 +294,99 @@ class PortalTest(unittest.TestCase):
         self.assertTrue(uplinks[1]["default_route"])
         self.assertEqual(uplinks[1]["prefixes"][0]["prefix"], "2001:db8:1234::/48")
         self.assertEqual(uplinks[1]["dns"], ["2001:db8::53"])
+
+    def test_ipv6_nas_uses_source_as_userip(self):
+        source = "2001:db8::20"
+        entry = {"account": "student", "password": "private", "nas_ip": "192.0.2.9"}
+        session = {"endpoint": {"source": source}, "portal_mac": None}
+        config = {"login_method": 1, "check_online_method": 0, "account_prefix": 0,
+                  "password_cut": 0, "en_md5": 0}
+        with (patch.object(client, "request", side_effect=[
+                ({"data": config}, session["endpoint"]), ({"result": 1}, {})]) as request,
+              patch("builtins.print")):
+            client.login(self.wan, None, session, credentials=entry)
+        fields = request.call_args.args[4]
+        self.assertEqual(fields["wlan_ac_ip"], entry["nas_ip"])
+        self.assertEqual(fields["wlan_user_ip"], source)
+        self.assertEqual(fields["wlan_user_ipv6"], "")
+        self.assertEqual(client.portal_addresses(self.wan, source, ""), ("192.0.2.20", source))
+        self.assertEqual(client.portal_addresses(self.wan, "192.0.2.20", ""), ("192.0.2.20", ""))
+
+    def test_history_is_per_interface_and_accepts_legacy_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "last-login.json"
+            path.write_text('{"interface":"wwan","time":"old","server_ip":""}')
+            with patch.object(client, "LAST_LOGIN", path):
+                self.assertEqual(client.saved_login("wwan", None), "old")
+                for name in ("wwan4", "wwan6"):
+                    client.observe_login({"name": name}, None, {"portal_login_time": "time-" + name})
+                for name in ("wwan4", "wwan6"):
+                    self.assertEqual(client.saved_login(name, None), "time-" + name)
+
+    def rpc(self, mode, name, entries):
+        with (patch.object(client.sys, "stdin", StringIO(json.dumps({"interface": name}))),
+              patch.object(client, "read_mapping", return_value=entries),
+              patch("builtins.print") as output):
+            client.serve_rpc("rpc-" + mode, "wwan4", None, "dual", None, "", True, "pool")
+            return json.loads(output.call_args.args[0])
+
+    def test_rpc_queries_selected_pool_interface_and_account(self):
+        entry = {"enabled": True, "account": "student", "server_ip": "2001:db8::5"}
+        entries = {"wwan4": dict(entry, server_ip="192.0.2.1"), "wwan6": entry}
+        target = ("wwan6", ipaddress.ip_address(entry["server_ip"]), "auto", None)
+        with (patch.object(client, "snapshot", return_value={"state": "offline"}) as status,
+              patch.object(client, "account_summary", return_value={}) as summary):
+            self.assertEqual(self.rpc("status", "wwan6", entries)["state"], "offline")
+            status.assert_called_once_with(*target, expected="student")
+            self.rpc("account", "wwan6", entries)
+            summary.assert_called_once_with(*target, credentials=entry)
+
+    def test_rpc_actions_require_enabled_target_and_use_its_server(self):
+        entry = {"enabled": True, "account": "student", "password": "private", "server_ip": "2001:db8::5"}
+        entries = {"wwan4": dict(entry, enabled=False), "wwan6": entry}
+        with (patch.object(client, "pool_probe", return_value=({"wwan6": self.wan}, {})),
+              patch.object(client, "is_paused", return_value=False),
+              patch.object(client, "clear_pause") as clear,
+              patch.object(client.subprocess, "Popen") as spawn):
+            for op in ("login", "logout", "resume"):
+                for name in ("", "lan", "wwan4", "../wwan6"):
+                    self.assertFalse(self.rpc(op, name, entries)["ok"])
+            spawn.assert_not_called()
+            clear.assert_not_called()
+            for op in ("login", "logout"):
+                self.assertTrue(self.rpc(op, "wwan6", entries)["ok"])
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[2:5], [op, "--interface", "wwan6"])
+                self.assertIn("--pool-member", command)
+                self.assertIn(entry["server_ip"], command)
+                self.assertNotIn("private", command)
+            self.assertTrue(self.rpc("resume", "wwan6", entries)["ok"])
+            clear.assert_called_once_with("wwan6")
+
+    def test_manual_login_uses_bound_credentials_and_local_mac(self):
+        entry = {"account": "student", "password": "private"}
+        session = {"online": False, "portal_mac": "00:00:00:00:00:00"}
+        with (patch.object(client, "read_interface", return_value=self.wan),
+              patch.object(client, "check_connection", return_value=([session], {})),
+              patch.object(client, "authentication_event"), patch("builtins.print"),
+              patch.object(client, "is_paused", return_value=False),
+              patch.object(client, "attempt_login", return_value=True) as attempt):
+            client.run("login", "wwan", None, 60, 2, credentials=entry)
+            attempt.assert_called_once_with(self.wan, None, dict(session, portal_mac=None),
+                                            "auto", credentials=entry)
+
+    def test_mismatch_and_errors_are_isolated_by_interface(self):
+        state = {"online": True, "account": "different", "endpoint": {"source": "192.0.2.20"}}
+        events = [{"interface": name, "event": "failed", "reason": name} for name in ("wwan", "wwan6")]
+        with (patch.object(client, "read_interface", return_value=self.wan),
+              patch.object(client, "read_events", return_value=events),
+              patch.object(client, "check_connection", return_value=([state], {}))):
+            result = client.snapshot("wwan", None, expected="student")
+            self.assertEqual(result["state"], "mismatch")
+            self.assertFalse(result["ok"])
+            state["online"] = False
+            self.assertEqual(client.snapshot("wwan", None)["last_error"], "wwan")
+        self.assertEqual(client.rejection_reason({"msg": "Portal协议认证出现异常！"}), "Portal 协议认证出现异常")
 
     def test_logout_targets_only_the_verified_session_and_pauses_reconnect(self):
         online = {"online": True, "account": "student", "server_ip": None, "portal_mac": None,
