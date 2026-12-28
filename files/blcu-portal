@@ -24,7 +24,7 @@ SECRETS = Path("/etc/blcu-portal/credentials.json")
 LAST_LOGIN = SECRETS.parent / "last-login.json"
 EVENT_LOG = SECRETS.parent / "authentication-log.json"
 UPDATE_STATE = Path("/tmp/blcu-portal-update.json")
-VERSION = "0.5.5"
+VERSION = "0.5.6"
 PAUSED = SECRETS.parent / "paused"
 AUTH_LOCK = Path("/var/lock/blcu-portal.lock")
 POOL = SECRETS.parent / "accounts.json"
@@ -884,6 +884,98 @@ def check_update(value):
     return read_update()
 
 
+CLASH_HOOK = Path("/etc/openclash/custom/openclash_custom_overwrite.sh")
+CLASH_INIT = Path("/etc/init.d/openclash")
+CLASH_LOCK = Path("/var/lock/blcu-portal-ipv6.lock")
+CLASH_CACHE = Path("/tmp/openclash.change")
+CLASH_HELPER = Path("/usr/libexec/blcu-portal-ipv6.rb")
+CLASH_LINE = ('[ ! -f /usr/libexec/blcu-portal-ipv6.rb ] || '
+              '/usr/bin/ruby /usr/libexec/blcu-portal-ipv6.rb "$1" || :  # blcu-portal-ipv6\n')
+
+
+def preference_script(script, enabled):
+    if script.count(CLASH_LINE) > 1 or "# blcu-portal-ipv6" in script.replace(CLASH_LINE, ""):
+        raise Stop("OpenClash 覆写脚本有冲突，请检查自定义内容")
+    original = script.replace(CLASH_LINE, "")
+    if not enabled:
+        return original
+    end = re.search(r"(?m)^exit 0[ \t]*\s*\Z", original)
+    if not end:
+        raise Stop("无法识别 OpenClash 自定义覆写脚本结尾")
+    return original[:end.start()] + CLASH_LINE + original[end.start():]
+
+
+def clash_option(key):
+    result = subprocess.run(["uci", "-q", "get", "openclash.config." + key],
+                            capture_output=True, timeout=2, check=False, text=True)
+    return result.stdout.strip()
+
+
+def preference_status():
+    state = {"enabled": False, "available": False, "applied": False}
+    try:
+        if not CLASH_HOOK.is_file() or CLASH_HOOK.is_symlink() or not CLASH_INIT.is_file():
+            raise Stop("需要安装支持自定义覆写的 OpenClash（Mihomo 内核）")
+        script = CLASH_HOOK.read_text()
+        state["enabled"] = CLASH_LINE in script
+        if not CLASH_HELPER.is_file() or not Path("/usr/bin/ruby").is_file():
+            raise Stop("缺少 OpenClash 的 Ruby 环境或插件覆写组件")
+        if not Path("/etc/openclash/core/clash_meta").is_file():
+            raise Stop("需要安装 OpenClash 的 Mihomo 内核")
+        if clash_option("enable") != "1":
+            raise Stop("请先启用 OpenClash")
+        if clash_option("proxy_mode") != "direct" or clash_option("operation_mode") != "fake-ip":
+            raise Stop("仅在 OpenClash 全局直连和 Fake-IP 模式下生效")
+        preference_script(script, True)
+        state["available"] = True
+        profile = Path(clash_option("config_path")).name
+        generated = Path("/etc/openclash") / profile
+        if profile and generated.is_file():
+            state["applied"] = "NETWORK,TCP,BLCU-IPv6-Prefer" in generated.read_text()
+        state["message"] = ("运行配置已启用 IPv6 优先" if state["applied"] else "运行配置未启用 IPv6 优先")
+    except Stop as error:
+        state["message"] = str(error)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        state["message"] = "无法读取 OpenClash 配置"
+    return state
+
+
+def set_preference(enabled):
+    with CLASH_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = preference_status()
+        if enabled and not state["available"]:
+            raise Stop(state["message"])
+        if state["enabled"] == enabled:
+            return "设置未改变"
+        if CLASH_HOOK.is_symlink() or not CLASH_HOOK.is_file():
+            raise Stop("无法安全更新 OpenClash 覆写脚本")
+        original = CLASH_HOOK.read_text()
+        updated = preference_script(original, enabled)
+        with tempfile.NamedTemporaryFile(mode="w", dir=CLASH_HOOK.parent, delete=False) as handle:
+            temp = Path(handle.name)
+            try:
+                handle.write(updated)
+                handle.flush()
+                os.fchmod(handle.fileno(), CLASH_HOOK.stat().st_mode & 0o777)
+                if subprocess.run(["/bin/sh", "-n", str(temp)], capture_output=True, timeout=2).returncode:
+                    raise Stop("OpenClash 覆写脚本语法检查失败，未修改")
+                if CLASH_HOOK.read_text() != original:
+                    raise Stop("OpenClash 设置已变化，请刷新后重试")
+                temp.replace(CLASH_HOOK)
+            finally:
+                temp.unlink(missing_ok=True)
+        if clash_option("enable") == "1":
+            try:
+                CLASH_CACHE.unlink(missing_ok=True)
+                subprocess.Popen([str(CLASH_INIT), "restart"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                return "已保存，请手动重启 OpenClash"
+            return "已保存并请求重启 OpenClash，稍后刷新上游状态查看运行配置"
+        return "已关闭，OpenClash 下次启动时生效"
+
+
 def ipv6_upstreams(primary, exclusive):
     names = ([name for name, entry in read_mapping(POOL).items() if entry["enabled"]]
              if exclusive else [primary])
@@ -1048,11 +1140,23 @@ def serve_rpc(mode, interface, server_ip, address_mode, server_ipv6, update_sour
         print(json.dumps({"entries": entries, "version": VERSION, "enabled": pool_enabled, "exclusive": exclusive,
                           "fallback_interface": interface}))
         return 0
+    if mode == "rpc-prefer-ipv6":
+        try:
+            setting = json.load(sys.stdin).get("enabled")
+            if setting not in ("0", "1"):
+                raise Stop("请指定是否启用 IPv6 优先")
+            result = {"ok": True, "message": set_preference(setting == "1")}
+        except (Stop, OSError, ValueError, AttributeError, subprocess.TimeoutExpired) as failure:
+            result = {"ok": False, "message": str(failure) if isinstance(failure, Stop)
+                      else "无法更新 OpenClash，请刷新状态核对"}
+        print(json.dumps(result))
+        return 0
     if mode == "rpc-ipv6":
         try:
             status = ipv6_upstreams(interface, exclusive)
         except (Retry, ValueError, OSError, subprocess.TimeoutExpired):
             status = {"upstreams": [], "message": "暂时无法读取 IPv6 上游状态"}
+        status["preference"] = preference_status()
         print(json.dumps(status))
         return 0
     if mode == "rpc-logs":
@@ -1071,7 +1175,7 @@ def main():
     parser.add_argument("mode", choices=["status", "login", "logout", "watch", "configure", "rpc-logout", "rpc-resume",
                                          "rpc-status", "rpc-login", "rpc-credentials", "rpc-account",
                                          "rpc-logs", "rpc-update", "rpc-check-update", "update-watch",
-                                         "rpc-pool", "rpc-pool-save", "rpc-pool-remove", "pool-watch", "rpc-ipv6"])
+                                         "rpc-pool", "rpc-pool-save", "rpc-pool-remove", "pool-watch", "rpc-ipv6", "rpc-prefer-ipv6"])
     parser.add_argument("--pool-member", action="store_true")
     parser.add_argument("--interface", default="wan")
     parser.add_argument("--server-ip", default="", help="认证服务器 IP 地址，留空使用系统 DNS")

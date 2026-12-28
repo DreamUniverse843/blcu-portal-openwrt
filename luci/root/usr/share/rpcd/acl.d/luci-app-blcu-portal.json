@@ -28,7 +28,8 @@
           "pool-save",
           "pool-remove",
           "logout",
-          "resume"
+          "resume",
+          "prefer-ipv6"
         ]
       }
     }

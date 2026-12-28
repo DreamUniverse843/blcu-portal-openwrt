@@ -26,6 +26,9 @@ const poolSave = rpc.declare({
 const poolRemove = rpc.declare({
 	object: 'blcu-portal', method: 'pool-remove', params: [ 'interface' ], reject: true
 });
+const setPreference = rpc.declare({
+	object: 'blcu-portal', method: 'prefer-ipv6', params: [ 'enabled' ], reject: true
+});
 const ipv6State = rpc.declare({ object: 'blcu-portal', method: 'ipv6', reject: true });
 const login = rpc.declare({ object: 'blcu-portal', method: 'login', params: [ 'interface' ], reject: true });
 
@@ -610,6 +613,41 @@ return view.extend({
 			toolbar(action(this, _('添加绑定'), () => { resetPool(); openEditor(false); }, 'add'),
 				action(this, _('刷新账号池'), refreshPool)), poolFeedback, scrollTable(poolTable));
 
+		const prefer = E('input', {
+			type: 'checkbox', role: 'switch', 'aria-label': _('双栈域名优先使用 IPv6'), disabled: true
+		});
+		const preferMessage = E('p', { role: 'status' }, _('正在检查 OpenClash…'));
+		let savingPreference = false;
+		const showPreference = state => {
+			prefer.checked = !!state.enabled;
+			prefer.disabled = !state.available && !state.enabled;
+			preferMessage.textContent = state.message || _('请更新校园网插件后端');
+		};
+		prefer.addEventListener('change', async () => {
+			const enabled = prefer.checked;
+			const prompt = enabled
+				? _('启用后会在 OpenClash 自定义覆写脚本加入一行调用，并重启 OpenClash。直连模式会生成仅直连的规则配置，连接可能短暂中断。继续吗？')
+				: _('移除 IPv6 优先覆写并重启已启用的 OpenClash？连接可能短暂中断。');
+			if (!window.confirm(prompt)) {
+				prefer.checked = !enabled;
+				return;
+			}
+			savingPreference = true;
+			prefer.disabled = true;
+			try {
+				const result = await setPreference(enabled ? '1' : '0');
+				if (!result.ok)
+					throw new Error(result.message);
+				preferMessage.textContent = result.message;
+			} catch (error) {
+				prefer.checked = !enabled;
+				preferMessage.textContent = _('请刷新上游状态核对开关');
+				showError(error);
+			} finally {
+				savingPreference = false;
+				prefer.disabled = false;
+			}
+		});
 		const upstreamInfo = E('div', { 'aria-live': 'polite' });
 		const ipv6Feedback = E('p', { role: 'status', class: 'blcu-feedback' });
 		const prefixInput = E('select', { class: 'cbi-input-select', 'aria-label': _('委派前缀') });
@@ -665,6 +703,8 @@ return view.extend({
 		const refreshIPv6 = async () => {
 			try {
 				const data = await ipv6State();
+				if (!savingPreference)
+					showPreference(data.preference || {});
 				const uplinks = data.upstreams || [];
 				upstreamInfo.replaceChildren(...uplinks.map(upstream => E('div', {}, [
 					E('h4', {}, [ upstream.interface + (upstream.device ? ' · ' + upstream.device : '') ]),
@@ -714,6 +754,11 @@ return view.extend({
 		panel(section, 'ipv6', '_ipv6', '',
 			E('h3', {}, _('上游 IPv6')),
 			toolbar(action(this, _('刷新上游状态'), refreshIPv6)), upstreamInfo,
+			E('h3', {}, _('双栈域名访问')),
+			E('label', {}, [ prefer, ' ', _('双栈域名优先使用 IPv6') ]),
+			E('p', {}, _('此功能需要安装 OpenClash（Mihomo 内核），并使用 Fake-IP 和全局直连模式。仅影响 OpenClash 接管的域名 TCP 连接，IPv6 连接失败时回退到 IPv4。')),
+			E('p', {}, _('切换并确认后立即重启 OpenClash。无需向 LAN 下发 IPv6 前缀。')),
+			preferMessage,
 			E('h3', {}, _('向 LAN 下发')),
 			field(_('委派前缀'), prefixInput), field(_('下发接口'), lanInput),
 			field(_('下发方式'), methodInput), toolbar(stageIPv6),

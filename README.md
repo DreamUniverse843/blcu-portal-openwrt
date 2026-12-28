@@ -21,6 +21,16 @@
 
 「IPv6」先显示上游 IPv6 地址、默认路由、DNS 和 DHCPv6-PD 委派前缀。获取可下发的前缀后，可为选定的下游 LAN 暂存 SLAAC、SLAAC 加无状态 DHCPv6、或有状态 DHCPv6 配置。核对待应用项后再通过 LuCI 应用。
 
+## 双栈域名优先使用 IPv6（可选）
+
+**此功能需要安装 OpenClash（`luci-app-openclash`）及 Mihomo 内核。** 校园网认证、账号池、计费与 IPv6 前缀下发均可独立使用。使用 OpenClash 自带的 Ruby 覆写环境，选择 Fake-IP 和全局直连模式。
+
+在「服务 → 北语校园网 → IPv6 → 双栈域名访问」打开开关。默认关闭。确认后会在 OpenClash 的 `openclash_custom_overwrite.sh` 末尾的 `exit 0` 前加入一行调用，并重启 OpenClash。刷新上游状态可查看运行配置是否已应用。关闭时移除这行调用并重启。卸载插件前请先关闭开关。
+
+- 上游需要可用的 IPv6 地址和默认路由。即使没有 DHCPv6-PD，OpenClash 仍可为它接管的 TCP 域名连接选择 IPv6，连接失败时回退 IPv4。
+- Mihomo 内置 DIRECT 的地址偏好固定。启用时只在由全局直连模式生成的临时配置中使用规则模式，TCP 走 `ip-version: ipv6-prefer` 的直连出站，其他流量走 DIRECT。原始订阅和 LAN DNS 不变。需要使用代理分流时先关闭此开关，再切换模式。
+- 此设置不控制绕过 OpenClash 的流量、直接访问 IP 的连接或 UDP/QUIC。它不会给 LAN 分配 IPv6 地址，也不会为客户端强制返回 AAAA 记录。
+
 ## 构建与发布
 
 [SDK 构建矩阵](.github/sdk-matrix.json) 为每个支持的 OpenWrt 和 ImmortalWrt 固件版本的每个官方包架构固定一个代表性 SDK，记录目标平台和 SHA-256。相同版本和包架构的设备可以使用同一组产物。运行 `python3 .github/generate-sdk-matrix.py` 可按官方索引重新生成矩阵。主分支推送、PR、手动运行和推送 v 标签都会运行测试并构建全部架构。标签版本与 Makefile 一致时，工作流将产物发到同一个 Release，正文取自 [更新日志](CHANGELOG.md) 的对应版本。
