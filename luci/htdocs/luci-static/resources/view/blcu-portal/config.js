@@ -29,7 +29,7 @@ const poolRemove = rpc.declare({
 const setPreference = rpc.declare({
 	object: 'blcu-portal', method: 'prefer-ipv6', params: [ 'enabled' ], reject: true
 });
-const ipv6State = rpc.declare({ object: 'blcu-portal', method: 'ipv6', reject: true });
+const ipv6State = rpc.declare({ object: 'blcu-portal', method: 'ipv6', nobatch: true, reject: true });
 const login = rpc.declare({ object: 'blcu-portal', method: 'login', params: [ 'interface' ], reject: true });
 
 const logout = rpc.declare({ object: 'blcu-portal', method: 'logout', params: [ 'interface' ], reject: true });
@@ -87,6 +87,32 @@ function rows(entries) {
 
 function infoTable() {
 	return E('table', { class: 'table blcu-info' });
+}
+
+function upstreamTable(uplinks) {
+	const titles = [ _('上联接口'), _('IPv6 地址'), _('默认路由'), _('委派前缀（PD）'), _('IPv6 DNS') ];
+	const row = (cells, empty = false) => E('div', { class: empty ? 'v6-row v6-empty' : 'v6-row', role: 'row' }, cells);
+	const header = row(titles.map(title => E('div', { role: 'columnheader' }, title)));
+	const values = (items, empty = '—') => items.length
+		? E('div', {}, items.map(value => E('div', {}, [ String(value) ]))) : empty;
+	const body = uplinks.map(link => {
+		const addresses = link.addresses || [];
+		const prefixes = (link.prefixes || []).map(item => item.prefix);
+		const ready = link.up && addresses.length && link.default_route;
+		const state = !link.up ? _('接口未连接') : ready ? _('已连接') :
+			!addresses.length ? _('无 IPv6 地址') : _('无默认路由');
+		const iface = E('div', { class: 'v6-iface', title: link.device || '' }, [ link.interface ]);
+		const indicator = E('div', { class: 'v6-state' + (ready ? ' v6-ready' : addresses.length ? ' v6-wait' : '') }, state);
+		return row([
+			E('div', { class: 'v6-cell', role: 'rowheader' }, [ iface, indicator ]),
+			...[ values(addresses), link.default_route ? _('已配置') : '—',
+				values(prefixes, ready ? _('未获得') : '—'), values(link.dns || []) ].map((value, i) =>
+				E('div', { class: 'v6-cell', role: 'cell' }, [
+					E('span', { class: 'v6-key', 'aria-hidden': 'true' }, i === 2 ? _('委派前缀') : titles[i + 1]), value
+				]))
+		], !addresses.length && !link.default_route && !prefixes.length && !(link.dns || []).length);
+	});
+	return E('div', { class: 'v6-upstreams', role: 'table', 'aria-label': _('上游 IPv6') }, [ header, ...body ]);
 }
 
 function prefixKey(upstream, prefix) {
@@ -392,6 +418,50 @@ return view.extend({
 				.blcu-panel input, .blcu-panel select, .blcu-editor select, .blcu-editor input { max-width:100%; box-sizing:border-box }
 			}
 			.blcu-panel p:empty { display:none }
+			#blcu-v6 { --line:rgba(128,138,155,.22); --subtle:rgba(128,138,155,.075); width:100%; min-width:0; line-height:1.55; text-align:left; container-type:inline-size }
+			#blcu-v6 * { box-sizing:border-box }
+			#blcu-v6 [hidden], #blcu-v6 .v6-note:empty { display:none !important }
+			#blcu-v6 .v6-group { padding:1.15rem 0; display:grid; gap:.75rem; grid-template-columns:minmax(0,1fr) }
+			#blcu-v6 .v6-group:first-child { padding-top:0 }
+			#blcu-v6 .v6-group + .v6-group { border-top:1px solid var(--line) }
+			#blcu-v6 .v6-head { display:flex; align-items:center; justify-content:space-between; gap:.75rem }
+			#blcu-v6 .v6-title { font-size:1.1rem; font-weight:600; line-height:1.45 }
+			#blcu-v6 .v6-head .cbi-button, #blcu-v6 .v6-form .cbi-button { margin:0; float:none; width:auto; min-width:0; white-space:nowrap; flex:none }
+			#blcu-v6 .v6-head .cbi-button { padding:.4rem .9rem; font-size:.88rem; height:auto; line-height:1.5 }
+			#blcu-v6 .v6-note { font-size:.9rem; opacity:.82; overflow-wrap:anywhere }
+			#blcu-v6 .v6-upstreams { border:1px solid var(--line); border-radius:.4rem; overflow:hidden }
+			#blcu-v6 .v6-row { display:grid; grid-template-columns:1.15fr 2fr .9fr 1.2fr 1.6fr; align-items:center; gap:.8rem; padding:.75rem 1rem }
+			#blcu-v6 .v6-row + .v6-row { border-top:1px solid var(--line) }
+			#blcu-v6 .v6-row:first-child { font-size:.86rem; font-weight:600; background:var(--subtle); padding-block:.5rem }
+			#blcu-v6 .v6-cell { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+			#blcu-v6 .v6-key { display:none }
+			#blcu-v6 .v6-iface { font-weight:600; font-size:1rem }
+			#blcu-v6 .v6-state { display:flex; align-items:center; gap:.4em; font-size:.85rem }
+			#blcu-v6 .v6-state::before { content:""; background:#939baa; width:.55em; height:.55em; border-radius:50%; flex:none }
+			#blcu-v6 .v6-ready::before { background:#22af7c }
+			#blcu-v6 .v6-wait::before { background:#df9c2b }
+			#blcu-v6 .v6-toggle { appearance:none; -webkit-appearance:none; display:inline-flex; align-items:center; justify-content:center; flex:none; gap:.55rem; min-height:2.4rem; width:auto; background:transparent; color:inherit; font:inherit; line-height:1.4; padding:0; margin:0; border:0; box-shadow:none; cursor:pointer }
+			#blcu-v6 .v6-toggle:focus-visible { outline:2px solid #6275dd; outline-offset:3px }
+			#blcu-v6 .v6-toggle:disabled { cursor:default; opacity:.65 }
+			#blcu-v6 .v6-track { display:block; background:#929bad; border-radius:1rem; padding:3px; width:42px; height:24px }
+			#blcu-v6 .v6-track::before { content:""; display:block; width:18px; height:18px; border-radius:50%; background:white; box-shadow:0 1px 3px #0003 }
+			#blcu-v6 .v6-toggle[aria-checked=true] .v6-track { background:#576cde }
+			#blcu-v6 .v6-toggle[aria-checked=true] .v6-track::before { transform:translateX(18px) }
+			#blcu-v6 .v6-copy { display:grid; gap:.28rem }
+			#blcu-v6 .v6-form { display:flex; flex-wrap:wrap; gap:1rem; align-items:end }
+			#blcu-v6 .v6-field { display:grid; flex:1 1 13rem; min-width:0; gap:.35rem }
+			#blcu-v6 .v6-field select { width:100%; min-width:0; max-width:100%; margin:0; text-overflow:ellipsis }
+			@container (max-width: 48rem) {
+				#blcu-v6 .v6-row:first-child { display:none }
+				#blcu-v6 .v6-row { grid-template-columns:minmax(0,1fr); padding:.75rem; gap:.4rem }
+				#blcu-v6 .v6-row:nth-child(2) { border-top:none }
+				#blcu-v6 .v6-cell { display:grid; gap:.5rem; grid-template-columns:6em minmax(0,1fr) }
+				#blcu-v6 .v6-cell:first-child { display:flex; justify-content:space-between; align-items:center; background:var(--subtle); padding:.55rem .75rem; margin:-.75rem -.75rem .2rem }
+				#blcu-v6 .v6-empty .v6-cell:not(:first-child) { display:none }
+				#blcu-v6 .v6-empty .v6-cell:first-child { background:transparent; padding:0; margin:0 }
+				#blcu-v6 .v6-key { display:block; opacity:.8 }
+			}
+
 		`);
 		const statusPanel = section.taboption('status', form.DummyValue, '_status', '');
 		statusPanel.renderWidget = () => E('div', { class: 'blcu-panel' }, [
@@ -613,43 +683,58 @@ return view.extend({
 			toolbar(action(this, _('添加绑定'), () => { resetPool(); openEditor(false); }, 'add'),
 				action(this, _('刷新账号池'), refreshPool)), poolFeedback, scrollTable(poolTable));
 
-		const prefer = E('input', {
-			type: 'checkbox', role: 'switch', 'aria-label': _('双栈域名优先使用 IPv6'), disabled: true
-		});
-		const preferMessage = E('p', { role: 'status' }, _('正在检查 OpenClash…'));
+		const note = text => E('div', { class: 'v6-note' }, [ text ]);
+		const heading = (title, control) => E('div', { class: 'v6-head' }, [
+			E('div', { class: 'v6-title', role: 'heading', 'aria-level': '3' }, title), control
+		]);
+		const preferText = E('span', {}, _('检查中…'));
+		const track = E('span', { class: 'v6-track', 'aria-hidden': 'true', hidden: true });
+		const prefer = E('button', {
+			type: 'button', class: 'v6-toggle', role: 'switch', 'aria-checked': 'false',
+			'aria-label': _('双栈域名优先使用 IPv6'), disabled: true
+		}, [ preferText, track ]);
+		const preferMessage = E('div', { class: 'v6-note', role: 'status' });
 		let savingPreference = false;
+		let refreshing = false;
+		let preference = {};
 		const showPreference = state => {
-			prefer.checked = !!state.enabled;
-			prefer.disabled = !state.available && !state.enabled;
-			preferMessage.textContent = state.message || _('请更新校园网插件后端');
+			preference = state;
+			const known = typeof state.enabled === 'boolean';
+			prefer.disabled = !known || (!state.available && !state.enabled);
+			track.hidden = !known || prefer.disabled;
+			prefer.setAttribute('aria-checked', String(!!state.enabled));
+			preferText.textContent = !known ? _('待确认') : prefer.disabled ? _('不可用') :
+				state.enabled ? _('已开启') : _('已关闭');
+			preferMessage.textContent = !known ? _('未能确认开关状态，请刷新重试。') :
+				state.available && state.enabled === state.applied ? '' : state.message || '';
 		};
-		prefer.addEventListener('change', async () => {
-			const enabled = prefer.checked;
+		prefer.addEventListener('click', async () => {
+			if (savingPreference || refreshing || prefer.disabled)
+				return;
+			const enabled = !preference.enabled;
 			const prompt = enabled
 				? _('启用后会在 OpenClash 自定义覆写脚本加入一行调用，并重启 OpenClash。直连模式会生成仅直连的规则配置，连接可能短暂中断。继续吗？')
 				: _('移除 IPv6 优先覆写并重启已启用的 OpenClash？连接可能短暂中断。');
-			if (!window.confirm(prompt)) {
-				prefer.checked = !enabled;
+			if (!window.confirm(prompt))
 				return;
-			}
 			savingPreference = true;
-			prefer.disabled = true;
+			prefer.disabled = refreshButton.disabled = true;
 			try {
 				const result = await setPreference(enabled ? '1' : '0');
 				if (!result.ok)
 					throw new Error(result.message);
+				showPreference({ ...preference, enabled, message: result.message });
 				preferMessage.textContent = result.message;
 			} catch (error) {
-				prefer.checked = !enabled;
-				preferMessage.textContent = _('请刷新上游状态核对开关');
+				showPreference({});
 				showError(error);
 			} finally {
 				savingPreference = false;
-				prefer.disabled = false;
+				refreshButton.disabled = false;
 			}
 		});
-		const upstreamInfo = E('div', { 'aria-live': 'polite' });
-		const ipv6Feedback = E('p', { role: 'status', class: 'blcu-feedback' });
+		const upstreamInfo = E('div', { 'aria-live': 'polite' }, note(_('正在读取上游接口…')));
+		const ipv6Feedback = E('div', { class: 'v6-note', role: 'status' });
 		const prefixInput = E('select', { class: 'cbi-input-select', 'aria-label': _('委派前缀') });
 		const lanInput = E('select', { class: 'cbi-input-select', 'aria-label': _('下发到 LAN') });
 		const choices = {
@@ -700,69 +785,85 @@ return view.extend({
 			}
 		}, 'apply');
 		stageIPv6.disabled = true;
+		const lanField = (label, input) => E('div', { class: 'v6-field' }, [
+			E('span', {}, label), input
+		]);
+		const lanForm = E('div', { class: 'v6-form', hidden: true }, [
+			lanField(_('委派前缀'), prefixInput), lanField(_('下发接口'), lanInput),
+			lanField(_('下发方式'), methodInput), stageIPv6
+		]);
 		const refreshIPv6 = async () => {
+			if (refreshing || savingPreference)
+				return;
+			refreshing = true;
+			refreshButton.disabled = prefer.disabled = stageIPv6.disabled = true;
+			refreshButton.textContent = _('刷新中…');
+			upstreamInfo.setAttribute('aria-busy', 'true');
+			ipv6Feedback.textContent = '';
 			try {
 				const data = await ipv6State();
-				if (!savingPreference)
-					showPreference(data.preference || {});
 				const uplinks = data.upstreams || [];
-				upstreamInfo.replaceChildren(...uplinks.map(upstream => E('div', {}, [
-					E('h4', {}, [ upstream.interface + (upstream.device ? ' · ' + upstream.device : '') ]),
-					E('table', { class: 'table blcu-info' }, rows([
-						[ _('接口状态'), upstream.up ? _('已连接') : _('未连接') ],
-						[ _('IPv6 地址'), upstream.addresses.join(', ') ],
-						[ _('委派前缀（PD）'), upstream.prefixes.map(prefix => prefix.prefix).join(', ') || _('未获得') ],
-						[ _('IPv6 默认路由'), upstream.default_route ? _('已有') : _('未检测到') ],
-						[ _('IPv6 DNS'), upstream.dns.join(', ') ]
-					]))
-				])));
-				if (!uplinks.length)
-					upstreamInfo.append(E('p', {}, [ data.message || _('暂无校园网上游接口') ]));
+				upstreamInfo.replaceChildren(uplinks.length ? upstreamTable(uplinks) :
+					note(data.message || _('暂无校园网上游接口')));
+				showPreference(data.preference || {});
 				const before = prefixInput.value;
-				const prefixes = uplinks.filter(upstream => upstream.up).flatMap(upstream => upstream.prefixes
+				const prefixes = uplinks.filter(upstream => upstream.up).flatMap(upstream => (upstream.prefixes || [])
 					.filter(prefix => prefix.length <= 64)
 					.map(prefix => E('option', { value: prefixKey(upstream, prefix) },
 						upstream.interface + ' · ' + prefix.prefix)));
 				prefixInput.replaceChildren(...prefixes);
+				if (!prefixes.length) {
+					lanForm.hidden = true;
+					ipv6Feedback.textContent = data.message ? _('上游状态暂不可用。') :
+						_('上游尚未分配可下发的 IPv6 前缀（DHCPv6-PD）。获得前缀后即可设置下发方式。');
+					return;
+				}
 				if ([...prefixInput.options].some(item => item.value === before))
 					prefixInput.value = before;
 				try {
 					await Promise.all([uci.load('network'), uci.load('dhcp')]);
+					const currentLan = lanInput.value;
+					const dhcpInterfaces = uci.sections('dhcp', 'dhcp').map(item => item.interface || item['.name']);
+					const lan = uci.sections('network', 'interface')
+						.filter(item => item.proto === 'static' && item['.name'] !== 'loopback' &&
+							dhcpInterfaces.includes(item['.name']) &&
+							!uplinks.some(upstream => upstream.interface === item['.name'] ||
+								(item.device && item.device === upstream.device)));
+					lanInput.replaceChildren(...lan.map(item => E('option', { value: item['.name'] }, item['.name'])));
+					if ([...lanInput.options].some(item => item.value === currentLan))
+						lanInput.value = currentLan;
+					lanForm.hidden = stageIPv6.disabled = !lan.length;
+					if (!lan.length)
+						ipv6Feedback.textContent = _('未找到已有 DHCP 配置的下游 LAN 接口。');
 				} catch (error) {
+					lanForm.hidden = true;
 					ipv6Feedback.textContent = _('当前会话不能编辑 LAN 和 DHCP 配置。');
-					stageIPv6.disabled = true;
-					return;
 				}
-				const currentLan = lanInput.value;
-				const dhcpInterfaces = uci.sections('dhcp', 'dhcp').map(item => item.interface || item['.name']);
-				const lan = uci.sections('network', 'interface')
-					.filter(item => item.proto === 'static' && item['.name'] !== 'loopback' &&
-						dhcpInterfaces.includes(item['.name']) &&
-						!uplinks.some(upstream => upstream.interface === item['.name'] ||
-							(item.device && item.device === upstream.device)));
-				lanInput.replaceChildren(...lan.map(item => E('option', { value: item['.name'] }, item['.name'])));
-				if ([...lanInput.options].some(item => item.value === currentLan))
-					lanInput.value = currentLan;
-				stageIPv6.disabled = !prefixes.length || !lan.length;
-				ipv6Feedback.textContent = !prefixes.length ? _('上游暂未获得可下发的委派前缀。')
-					: !lan.length ? _('未找到已有 DHCP 配置的下游 LAN 接口。') : '';
 			} catch (error) {
-				ipv6Feedback.textContent = _('读取 IPv6 上游状态失败');
-				stageIPv6.disabled = true;
+				upstreamInfo.replaceChildren(note(_('上游状态读取失败，请刷新重试。')));
+				showPreference({});
+				lanForm.hidden = true;
+				ipv6Feedback.textContent = _('上游状态暂不可用。');
+			} finally {
+				upstreamInfo.removeAttribute('aria-busy');
+				refreshButton.textContent = _('刷新状态');
+				refreshButton.disabled = refreshing = false;
 			}
 		};
-		panel(section, 'ipv6', '_ipv6', '',
-			E('h3', {}, _('上游 IPv6')),
-			toolbar(action(this, _('刷新上游状态'), refreshIPv6)), upstreamInfo,
-			E('h3', {}, _('双栈域名访问')),
-			E('label', {}, [ prefer, ' ', _('双栈域名优先使用 IPv6') ]),
-			E('p', {}, _('此功能需要安装 OpenClash（Mihomo 内核），并使用 Fake-IP 和全局直连模式。仅影响 OpenClash 接管的域名 TCP 连接，IPv6 连接失败时回退到 IPv4。')),
-			E('p', {}, _('切换并确认后立即重启 OpenClash。无需向 LAN 下发 IPv6 前缀。')),
-			preferMessage,
-			E('h3', {}, _('向 LAN 下发')),
-			field(_('委派前缀'), prefixInput), field(_('下发接口'), lanInput),
-			field(_('下发方式'), methodInput), toolbar(stageIPv6),
-			ipv6Feedback);
+		const refreshButton = action(this, _('刷新状态'), refreshIPv6);
+		const ipv6Panel = E('div', { id: 'blcu-v6' }, [
+			E('div', { class: 'v6-group' }, [ heading(_('上游 IPv6'), refreshButton), upstreamInfo ]),
+			E('div', { class: 'v6-group' }, [
+				heading(_('双栈域名优先使用 IPv6'), prefer),
+				E('div', { class: 'v6-copy' }, [
+					note(_('OpenClash 接管的 TCP 连接优先使用 IPv6，连接失败时回退到 IPv4。')),
+					note(_('需要安装 OpenClash（Mihomo 内核），使用 Fake-IP 和全局直连模式。切换后会重启 OpenClash。')),
+					preferMessage
+				])
+			]),
+			E('div', { class: 'v6-group' }, [ heading(_('向 LAN 下发'), ''), lanForm, ipv6Feedback ])
+		]);
+		panel(section, 'ipv6', '_ipv6', '', ipv6Panel);
 
 		const logTable = E('table', { class: 'table' });
 		const logFeedback = E('p', { role: 'status' });
@@ -882,11 +983,24 @@ return view.extend({
 		poll.add(() => poolTable.getClientRects().length ? refreshPool() : null, 30);
 		poll.add(() => links.getClientRects().length ? refreshStatus() : null, 30);
 		return map.render().then(node => {
-			refreshStatus(true, current.entries ? current : null);
-			refreshLogs();
 			refreshPool(current);
-			refreshIPv6();
-			updateState().then(renderUpdate).catch(() => renderUpdate({ message: _('无法读取更新状态') }));
+			const loadTab = (child, callback) => {
+				const pane = child.closest('[data-tab]');
+				if (!pane || pane.getAttribute('data-tab-active') === 'true')
+					callback();
+				if (pane)
+					pane.addEventListener('cbi-tab-active', callback);
+			};
+			let initialPool = current.entries && links.closest('[data-tab]')?.getAttribute('data-tab-active') === 'true' ? current : null;
+			loadTab(links, () => {
+				const config = initialPool;
+				initialPool = null;
+				refreshStatus(true, config);
+			});
+			loadTab(ipv6Panel, refreshIPv6);
+			loadTab(logTable, refreshLogs);
+			loadTab(updateInfo, () => updateState().then(renderUpdate)
+				.catch(() => renderUpdate({ message: _('无法读取更新状态') })));
 			return node;
 		});
 	}
