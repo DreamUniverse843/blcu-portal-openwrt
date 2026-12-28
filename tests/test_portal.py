@@ -242,6 +242,7 @@ class PortalTest(unittest.TestCase):
             root = Path(folder)
             with (patch.object(client, "POOL", root / "accounts.json"),
                   patch.object(client, "POOL_STATUS", root / "state.json"),
+                  patch.object(client, "EVENT_LOG", root / "events.json"),
                   patch.object(client, "pool_probe", return_value=({"wwan2": wan}, {})),
                   patch.object(client, "check_connection", return_value=(
                       [{"online": True, "account": "someone-else"}], {})),
@@ -250,6 +251,32 @@ class PortalTest(unittest.TestCase):
                 client.pool_cycle("wwan", None, "auto", None, 1, {})
                 self.assertEqual(client.pool_rows()[0]["status"]["state"], "failed")
                 login.assert_not_called()
+
+    def test_pool_logs_transitions_once_and_keeps_latest_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            entry = {"enabled": True, "account": "private", "password": "secret"}
+            online = {"online": True, "account": "private"}
+            with (patch.object(client, "POOL", root / "accounts.json"),
+                  patch.object(client, "POOL_STATUS", root / "state.json"),
+                  patch.object(client, "EVENT_LOG", root / "log.json"),
+                  patch.object(client, "pool_probe", return_value=({"wwan": self.wan}, {})),
+                  patch.object(client, "observe_login"),
+                  patch.object(client, "check_connection", side_effect=[
+                      ([online], {}), ([online], {}), client.Retry("timeout"), ([online], {})])):
+                client.write_private_json(client.POOL, {"wwan": entry})
+                prev = {}
+                for _ in range(4):
+                    prev = client.pool_cycle(None, None, "auto", None, 2, prev)
+                with patch("builtins.print") as output:
+                    client.serve_rpc("rpc-logs", "wwan", None, "auto", None, "", True, "pool")
+                data = output.call_args.args[0]
+                self.assertNotIn("secret", data)
+                self.assertNotIn("private", data)
+                events = json.loads(data)["entries"]
+                self.assertEqual([row["event"] for row in events], ["state", "check_failed", "state"])
+                self.assertEqual(events[1]["reason"], "timeout")
+                self.assertEqual(events[0]["reason"], "检测到已认证")
 
     def test_pool_confirmation_checks_the_authenticated_account(self):
         with (patch.object(client.time, "sleep"),

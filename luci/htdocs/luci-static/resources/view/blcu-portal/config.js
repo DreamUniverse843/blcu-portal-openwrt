@@ -15,7 +15,7 @@ const credentials = rpc.declare({
 	params: [ 'account', 'password' ],
 	reject: true
 });
-const readLogs = rpc.declare({ object: 'blcu-portal', method: 'logs', reject: true });
+const readLogs = rpc.declare({ object: 'blcu-portal', method: 'logs', nobatch: true, reject: true });
 const updateState = rpc.declare({ object: 'blcu-portal', method: 'update', reject: true });
 const checkUpdate = rpc.declare({ object: 'blcu-portal', method: 'check-update', reject: true });
 const poolState = rpc.declare({ object: 'blcu-portal', method: 'pool', reject: true });
@@ -418,6 +418,31 @@ return view.extend({
 				.blcu-panel input, .blcu-panel select, .blcu-editor select, .blcu-editor input { max-width:100%; box-sizing:border-box }
 			}
 			.blcu-panel p:empty { display:none }
+			#blcu-logs { width:100%; line-height:1.55; text-align:left; container-type:inline-size }
+			#blcu-logs [hidden], #blcu-logs .log-message:empty { display:none !important }
+			#blcu-logs .log-top, #blcu-logs .log-pager { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap }
+			#blcu-logs .log-top { margin-bottom:.8rem }
+			#blcu-logs .log-top strong { margin-right:auto }
+			#blcu-logs .log-pager { justify-content:flex-end; margin-top:.8rem }
+			#blcu-logs select, #blcu-logs button { min-width:0; width:auto; margin:0; float:none; font-size:.9rem }
+			#blcu-logs .log-message { padding:.65rem 0 }
+			#blcu-logs .log-table { width:100%; margin:0; border-collapse:collapse; font-size:.9rem }
+			#blcu-logs .log-table th, #blcu-logs .log-table td { text-align:left; padding:.6rem .75rem; line-height:1.5; border:0; border-bottom:1px solid rgba(128,138,155,.22); white-space:nowrap }
+			#blcu-logs .log-table th { background:rgba(128,138,155,.09); font-weight:600 }
+			#blcu-logs .log-table td:last-child { white-space:normal; overflow-wrap:anywhere; width:44% }
+			#blcu-logs [data-event=success] td:nth-child(4) { color:#199869 }
+			#blcu-logs [data-event$=failed] td:nth-child(4) { color:#db4659 }
+			@container (max-width: 49rem) {
+				#blcu-logs .log-top strong { width:100% }
+				#blcu-logs .log-top, #blcu-logs .log-pager { justify-content:space-between }
+				#blcu-logs .log-table, #blcu-logs tbody { display:block }
+				#blcu-logs .log-table thead { display:none }
+				#blcu-logs .log-table tr { display:grid; grid-template-columns:1fr auto auto; gap:.3rem .7rem; padding:.7rem 0; border-top:1px solid rgba(128,138,155,.25) }
+				#blcu-logs .log-table td, #blcu-logs .log-table td:last-child { display:block; padding:0; border:0; width:auto; white-space:normal; overflow-wrap:anywhere }
+				#blcu-logs .log-table td:first-child { grid-column:1/-1; opacity:.8 }
+				#blcu-logs .log-table td:nth-child(4) { grid-row:2; grid-column:1; font-weight:600 }
+				#blcu-logs .log-table td:last-child { grid-column:1/-1 }
+			}
 			#blcu-v6 { --line:rgba(128,138,155,.22); --subtle:rgba(128,138,155,.075); width:100%; min-width:0; line-height:1.55; text-align:left; container-type:inline-size }
 			#blcu-v6 * { box-sizing:border-box }
 			#blcu-v6 [hidden], #blcu-v6 .v6-note:empty { display:none !important }
@@ -865,39 +890,77 @@ return view.extend({
 		]);
 		panel(section, 'ipv6', '_ipv6', '', ipv6Panel);
 
-		const logTable = E('table', { class: 'table' });
-		const logFeedback = E('p', { role: 'status' });
+		const logBody = E('tbody');
+		const logFeedback = E('div', { role: 'status', class: 'log-message' }, _('正在读取认证日志…'));
+		const logCount = E('strong');
+		const logSize = E('select', { class: 'cbi-input-select', 'aria-label': _('每页条数') },
+			[10, 20, 50].map(n => E('option', { value: String(n) }, _('每页 %d 条').format(n))));
+		const logPage = E('select', { class: 'cbi-input-select', 'aria-label': _('跳转到页') });
 		const events = {
-			attempt: _('发起认证'),
-			success: _('认证成功'),
-			failed: _('认证失败'),
-			unconfirmed: _('认证结果待确认'),
-			state: _('状态变化'),
-			check_failed: _('状态检测失败'),
-			logout: _('退出登录'),
-			logout_pending: _('退出待确认'),
-			logout_failed: _('退出失败')
+			attempt: _('发起认证'), success: _('认证成功'), failed: _('认证失败'),
+			unconfirmed: _('认证结果待确认'), state: _('状态变化'), check_failed: _('状态检测失败'),
+			logout: _('退出登录'), logout_pending: _('退出待确认'), logout_failed: _('退出失败'),
+			resume: _('恢复认证')
 		};
-		const refreshLogs = async () => {
+		let entries = [], page = 1, loadingLogs = false, lastRead = 0;
+		const previous = E('button', { type: 'button', class: 'cbi-button', click: () => renderLogs(page - 1) }, _('上一页'));
+		const next = E('button', { type: 'button', class: 'cbi-button', click: () => renderLogs(page + 1) }, _('下一页'));
+		const pager = E('div', { class: 'log-pager', hidden: true }, [ previous, logPage, next ]);
+		const titles = [ _('时间'), _('接口'), _('地址族'), _('事件'), _('原因或结果') ];
+		const logTable = E('table', { class: 'log-table', hidden: true }, [
+			E('thead', {}, E('tr', {}, titles.map(title => E('th', { scope: 'col' }, title)))), logBody
+		]);
+		const renderLogs = requested => {
+			const size = Number(logSize.value) || 10;
+			const pages = Math.max(1, Math.ceil(entries.length / size));
+			page = Math.max(1, Math.min(requested, pages));
+			const start = (page - 1) * size;
+			const visible = entries.slice(start, start + size);
+			logCount.textContent = entries.length
+				? _('第 %d–%d 条，共 %d 条').format(start + 1, start + visible.length, entries.length)
+				: _('认证日志');
+			logPage.replaceChildren(...Array.from({ length: pages }, (unused, i) =>
+				E('option', { value: String(i + 1) }, _('%d / %d 页').format(i + 1, pages))));
+			logPage.value = String(page);
+			previous.disabled = page === 1;
+			next.disabled = page === pages;
+			pager.hidden = pages === 1;
+			logTable.hidden = !visible.length;
+			logBody.replaceChildren(...visible.map(entry =>
+				E('tr', { 'data-event': entry.event }, [
+					entry.time, entry.interface, entry.family ? 'IPv' + entry.family : '—',
+					events[entry.event] || entry.event, entry.reason || '—'
+				].map((value, i) => E('td', { 'data-label': titles[i] }, [ String(value || '—') ])))));
+		};
+		logSize.addEventListener('change', () => renderLogs(1));
+		logPage.addEventListener('change', () => renderLogs(Number(logPage.value)));
+		const refreshLogs = async (manual = false) => {
+			if (loadingLogs || (!manual && Date.now() - lastRead < 5000))
+				return;
+			loadingLogs = true;
+			refreshLogButton.disabled = true;
+			logFeedback.textContent = _('正在读取认证日志…');
 			try {
 				const response = await readLogs();
-				const entries = response.entries || [];
-				logTable.replaceChildren(
-					E('tr', { class: 'tr table-titles' }, [
-						_('时间'), _('接口'), _('地址族'), _('事件'), _('原因或结果')
-					].map(label => E('th', { class: 'th', scope: 'col' }, label))),
-					...entries.map(entry => E('tr', { class: 'tr' }, [
-						entry.time, entry.interface, entry.family ? 'IPv' + entry.family : '—',
-						events[entry.event] || '—', entry.reason || '—'
-					].map(value => E('td', { class: 'td' }, [ String(value) ]))))
-				);
+				if (!Array.isArray(response.entries))
+					throw new Error(_('日志格式无效'));
+				entries = response.entries;
+				renderLogs(manual ? 1 : page);
+				lastRead = Date.now();
 				logFeedback.textContent = entries.length ? '' : _('暂无认证日志');
 			} catch (error) {
-				logFeedback.textContent = _('认证日志读取失败');
+				logFeedback.textContent = entries.length
+					? _('刷新失败，当前显示上次读取的记录。') : _('认证日志读取失败，请点击刷新日志重试。');
+			} finally {
+				refreshLogButton.disabled = loadingLogs = false;
 			}
 		};
-		panel(section, 'logs', '_logs', '', toolbar(action(this, _('刷新日志'), refreshLogs)),
-			logFeedback, scrollTable(logTable));
+		const refreshLogButton = action(this, _('刷新日志'), () => refreshLogs(true));
+		const logPanel = E('div', { id: 'blcu-logs' }, [
+			E('div', { class: 'log-top' }, [ logCount, logSize, refreshLogButton ]),
+			logFeedback, logTable, pager
+		]);
+		panel(section, 'logs', '_logs', '', logPanel);
 
 		const enabled = section.taboption('settings', form.Flag, 'enabled', _('自动检测并重连'),
 			_('通过校园网 Portal 检测状态。连续确认离线后才重登，接口超时或状态未知时延后再查。'));
@@ -998,7 +1061,12 @@ return view.extend({
 				refreshStatus(true, config);
 			});
 			loadTab(ipv6Panel, refreshIPv6);
-			loadTab(logTable, refreshLogs);
+			// LuCI rebuilds the pane on save. Capture tab changes on the stable map.
+			node.addEventListener('cbi-tab-active', event => {
+				if (event.target.getAttribute('data-tab') === 'logs')
+					refreshLogs();
+			}, true);
+			refreshLogs();
 			loadTab(updateInfo, () => updateState().then(renderUpdate)
 				.catch(() => renderUpdate({ message: _('无法读取更新状态') })));
 			return node;

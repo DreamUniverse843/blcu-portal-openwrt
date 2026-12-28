@@ -24,7 +24,7 @@ SECRETS = Path("/etc/blcu-portal/credentials.json")
 LAST_LOGIN = SECRETS.parent / "last-login.json"
 EVENT_LOG = SECRETS.parent / "authentication-log.json"
 UPDATE_STATE = Path("/tmp/blcu-portal-update.json")
-VERSION = "0.5.6"
+VERSION = "0.5.7"
 PAUSED = SECRETS.parent / "paused"
 AUTH_LOCK = Path("/var/lock/blcu-portal.lock")
 POOL = SECRETS.parent / "accounts.json"
@@ -791,7 +791,16 @@ def pool_cycle(primary, server_ip, address_mode, server_ipv6, threshold, previou
             status.update(state="unknown", message=reason)
         statuses[name] = status
         next_cycle[name] = {"entry": entry, "next_due": next_due, "count": count, "blocked": blocked}
-    if statuses != read_mapping(POOL_STATUS):
+    cached = read_mapping(POOL_STATUS)
+    if statuses != cached:
+        for name, status in statuses.items():
+            old = cached.get(name, {})
+            if status["state"] == old.get("state") or status["state"] == "disabled":
+                continue
+            kind = "check_failed" if status["state"] in {"unknown", "failed"} else "state"
+            # A detected session may have been established outside this client.
+            reason = "检测到已认证" if status["state"] == "online" else status["message"]
+            authentication_event(name, kind, reason)
         write_private_json(POOL_STATUS, statuses)
     return next_cycle
 
@@ -1088,7 +1097,10 @@ def serve_rpc(mode, interface, server_ip, address_mode, server_ipv6, update_sour
             elif mode == "rpc-account":
                 result = account_summary(target, server_ip, address_mode, server_ipv6, credentials=entry)
             elif mode == "rpc-resume":
+                was_paused = is_paused(target)
                 clear_pause(target)
+                if was_paused:
+                    authentication_event(target, "resume", "已解除认证暂停")
                 result = {"ok": True, "message": "已解除该接口的认证暂停"}
             else:
                 if mode == "rpc-login" and is_paused(target):
