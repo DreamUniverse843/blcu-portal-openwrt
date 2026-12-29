@@ -21,15 +21,15 @@
 
 「IPv6」先显示上游 IPv6 地址、默认路由、DNS 和 DHCPv6-PD 委派前缀。获取可下发的前缀后，可为选定的下游 LAN 暂存 SLAAC、SLAAC 加无状态 DHCPv6、或有状态 DHCPv6 配置。核对待应用项后再通过 LuCI 应用。
 
-## 双栈域名优先使用 IPv6（可选）
+## NAT66 共享上游 IPv6
 
-**此功能需要安装 OpenClash（`luci-app-openclash`）及 Mihomo 内核。** 校园网认证、账号池、计费与 IPv6 前缀下发均可独立使用。使用 OpenClash 自带的 Ruby 覆写环境，选择 Fake-IP 和全局直连模式。
+在「服务 → 北语校园网 → IPv6」选择 wan 区域内的 DHCPv6 上游，暂存启用并保存应用。适用于取得公网地址但没有 PD 的网络，需要 fw4、LAN 的 RA 服务器、本地 ULA /48 和 LAN 到 wan 的转发。插件设置上游 sourcefilter=0、LAN ra_default=1，并仅对从指定设备发出的本地 ULA 流量做 IPv6 伪装。关闭时撤销这些设置。已有自定义选项时拒绝覆盖。设备名或 ULA 变化时请关闭后重新配置，卸载前请先关闭。
 
-在「服务 → 北语校园网 → IPv6 → 双栈域名访问」打开开关。默认关闭。确认后会在 OpenClash 的 `openclash_custom_overwrite.sh` 末尾的 `exit 0` 前加入一行调用，并重启 OpenClash。刷新上游状态可查看运行配置是否已应用。关闭时移除这行调用并重启。卸载插件前请先关闭开关。
+无需 OpenClash。旧版启用了覆写的用户可在本页移除。NAT66 不修改 DNS 或强制客户端优先 IPv6。若 DNS 不返回 AAAA，或客户端 VPN 接管路由，访问可能仍走 IPv4 或 VPN。
 
-- 上游需要可用的 IPv6 地址和默认路由。即使没有 DHCPv6-PD，OpenClash 仍可为它接管的 TCP 域名连接选择 IPv6，连接失败时回退 IPv4。
-- Mihomo 内置 DIRECT 的地址偏好固定。启用时只在由全局直连模式生成的临时配置中使用规则模式，TCP 走 `ip-version: ipv6-prefer` 的直连出站，其他流量走 DIRECT。原始订阅和 LAN DNS 不变。需要使用代理分流时先关闭此开关，再切换模式。
-- 此设置不控制绕过 OpenClash 的流量、直接访问 IP 的连接或 UDP/QUIC。它不会给 LAN 分配 IPv6 地址，也不会为客户端强制返回 AAAA 记录。
+## 强制双栈域名使用 IPv6
+
+在 IPv6 页开启 NAT66 并应用后，可勾选此项。默认关闭。需单实例 dnsmasq、支持通配符的 conf-dir 及上游 IPv6 DNS。开关会重启 dnsmasq。普通域名的查询将发送给上游校园 DNS 以确认公网 AAAA，命中时返回真实 AAAA 并对 A、HTTPS、SVCB 和 ANY 返回空应答，避免 IPv4 提示。未命中或探测超时沿用原默认上游。更具体的本地域名转发规则仍优先。该模式会影响 DNSSEC 验证及 HTTPS 服务发现，不能控制客户端加密 DNS、VPN、缓存和直接 IP 访问。关闭时删除临时转发配置。
 
 ## 构建与发布
 

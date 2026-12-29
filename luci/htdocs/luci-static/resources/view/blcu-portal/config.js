@@ -712,52 +712,80 @@ return view.extend({
 		const heading = (title, control) => E('div', { class: 'v6-head' }, [
 			E('div', { class: 'v6-title', role: 'heading', 'aria-level': '3' }, title), control
 		]);
-		const preferText = E('span', {}, _('检查中…'));
-		const track = E('span', { class: 'v6-track', 'aria-hidden': 'true', hidden: true });
-		const prefer = E('button', {
-			type: 'button', class: 'v6-toggle', role: 'switch', 'aria-checked': 'false',
-			'aria-label': _('双栈域名优先使用 IPv6'), disabled: true
-		}, [ preferText, track ]);
-		const preferMessage = E('div', { class: 'v6-note', role: 'status' });
-		let savingPreference = false;
 		let refreshing = false;
-		let preference = {};
-		const showPreference = state => {
-			preference = state;
-			const known = typeof state.enabled === 'boolean';
-			prefer.disabled = !known || (!state.available && !state.enabled);
-			track.hidden = !known || prefer.disabled;
-			prefer.setAttribute('aria-checked', String(!!state.enabled));
-			preferText.textContent = !known ? _('待确认') : prefer.disabled ? _('不可用') :
-				state.enabled ? _('已开启') : _('已关闭');
-			preferMessage.textContent = !known ? _('未能确认开关状态，请刷新重试。') :
-				state.available && state.enabled === state.applied ? '' : state.message || '';
-		};
-		prefer.addEventListener('click', async () => {
-			if (savingPreference || refreshing || prefer.disabled)
-				return;
-			const enabled = !preference.enabled;
-			const prompt = enabled
-				? _('启用后会在 OpenClash 自定义覆写脚本加入一行调用，并重启 OpenClash。直连模式会生成仅直连的规则配置，连接可能短暂中断。继续吗？')
-				: _('移除 IPv6 优先覆写并重启已启用的 OpenClash？连接可能短暂中断。');
-			if (!window.confirm(prompt))
-				return;
-			savingPreference = true;
-			prefer.disabled = refreshButton.disabled = true;
+		const natStatus = E('div', { class: 'v6-note', role: 'status' });
+		const natWan = E('select', { class: 'cbi-input-select', 'aria-label': _('NAT66 上游') });
+		const natId = 'blcu_nat66';
+		const owner = 'blcu-portal';
+		const natButton = action(this, _('暂存启用 NAT66'), async () => {
 			try {
-				const result = await setPreference(enabled ? '1' : '0');
-				if (!result.ok)
-					throw new Error(result.message);
-				showPreference({ ...preference, enabled, message: result.message });
-				preferMessage.textContent = result.message;
-			} catch (error) {
-				showPreference({});
-				showError(error);
-			} finally {
-				savingPreference = false;
-				refreshButton.disabled = false;
-			}
+				const saved = uci.get(owner, 'nat66', 'upstream');
+				const wan = saved || natWan.value;
+				const rule = uci.get('firewall', natId);
+				const source = uci.get('network', wan, 'sourcefilter');
+				const ra = uci.get('dhcp', 'lan', 'ra_default');
+				if (saved) {
+					if (!rule || rule.name !== 'BLCU-NAT66' || source !== '0' || ra !== '1')
+						throw new Error(_('配置已被其他服务修改，请先核对网络、RA 和防火墙设置。'));
+					uci.remove('firewall', natId);
+					uci.unset('network', wan, 'sourcefilter');
+					uci.unset('dhcp', 'lan', 'ra_default');
+					uci.remove(owner, 'nat66');
+					uci.set(owner, 'main', 'force_v6', '0');
+				} else {
+					const link = (await ipv6State()).upstreams.find(x => x.interface === wan);
+					const ula = uci.get('network', 'globals', 'ula_prefix');
+					const zone = uci.sections('firewall', 'zone').find(z => z.name === 'wan');
+					if (!link || !link.up || !link.default_route || !link.device ||
+							!link.addresses.some(a => /^[23]/.test(a)) ||
+							uci.get('network', wan, 'proto') !== 'dhcpv6' ||
+							!zone || !([].concat(zone.network || []).join(' ').split(/\s+/)).includes(wan))
+						throw new Error(_('请选择 wan 区域内已获得公网 IPv6 和默认路由的 DHCPv6 接口。'));
+					if (!/^f[cd][0-9a-f:]+\/48$/i.test(ula || '') || !uci.get('network', 'lan', 'ip6assign') ||
+							uci.get('dhcp', 'lan', 'ra') !== 'server')
+						throw new Error(_('需要本地 ULA /48、LAN 前缀分配和 RA 服务器。'));
+					if (rule || uci.get(owner, 'nat66') || source != null || ra != null)
+						throw new Error(_('已有同名配置或自定义 sourcefilter、ra_default，已停止以免覆盖。'));
+					uci.add('firewall', 'nat', natId);
+					const options = { name: 'BLCU-NAT66', family: 'ipv6', src: 'wan',
+						device: link.device, src_ip: ula, target: 'MASQUERADE' };
+					for (const [key, value] of Object.entries(options))
+						uci.set('firewall', natId, key, value);
+					uci.set('network', wan, 'sourcefilter', '0');
+					uci.set('dhcp', 'lan', 'ra_default', '1');
+					uci.add(owner, 'nat66', 'nat66');
+					uci.set(owner, 'nat66', 'upstream', wan);
+				}
+				await uci.save();
+				await ui.changes.init();
+				natButton.disabled = true;
+				natStatus.textContent = _('已暂存，请核对变更并保存应用。');
+			} catch (error) { showError(error); }
+		}, 'apply');
+		natButton.disabled = true;
+		const cleanup = action(this, _('移除旧 OpenClash 覆写'), async () => {
+			if (!window.confirm(_('移除旧版覆写并重启 OpenClash？'))) return;
+			const result = await setPreference('0');
+			if (!result.ok) return showError(new Error(result.message));
+			cleanup.hidden = true;
+			natStatus.textContent = result.message;
 		});
+		cleanup.hidden = true;
+		const loadNat = async data => {
+			cleanup.hidden = !data.preference?.enabled;
+			try {
+				await Promise.all(['network', 'dhcp', 'firewall', owner].map(c => uci.load(c)));
+				const saved = uci.get(owner, 'nat66', 'upstream');
+				const names = saved ? [saved] : data.upstreams.filter(x => x.up && x.default_route &&
+					x.addresses.some(a => /^[23]/.test(a))).map(x => x.interface);
+				natWan.replaceChildren(...names.map(name => E('option', { value: name }, name)));
+				natWan.disabled = !!saved;
+				natButton.textContent = saved ? _('暂存关闭 NAT66') : _('暂存启用 NAT66');
+				natButton.disabled = !names.length;
+				natStatus.textContent = saved ? _('已配置上游 ') + saved :
+					names.length ? _('未启用') : _('暂无可用 IPv6 上游');
+			} catch (error) { natStatus.textContent = _('无法读取网络或防火墙配置'); }
+		};
 		const upstreamInfo = E('div', { 'aria-live': 'polite' }, note(_('正在读取上游接口…')));
 		const ipv6Feedback = E('div', { class: 'v6-note', role: 'status' });
 		const prefixInput = E('select', { class: 'cbi-input-select', 'aria-label': _('委派前缀') });
@@ -818,10 +846,10 @@ return view.extend({
 			lanField(_('下发方式'), methodInput), stageIPv6
 		]);
 		const refreshIPv6 = async () => {
-			if (refreshing || savingPreference)
+			if (refreshing)
 				return;
 			refreshing = true;
-			refreshButton.disabled = prefer.disabled = stageIPv6.disabled = true;
+			refreshButton.disabled = natButton.disabled = stageIPv6.disabled = true;
 			refreshButton.textContent = _('刷新中…');
 			upstreamInfo.setAttribute('aria-busy', 'true');
 			ipv6Feedback.textContent = '';
@@ -830,7 +858,7 @@ return view.extend({
 				const uplinks = data.upstreams || [];
 				upstreamInfo.replaceChildren(uplinks.length ? upstreamTable(uplinks) :
 					note(data.message || _('暂无校园网上游接口')));
-				showPreference(data.preference || {});
+				await loadNat(data);
 				const before = prefixInput.value;
 				const prefixes = uplinks.filter(upstream => upstream.up).flatMap(upstream => (upstream.prefixes || [])
 					.filter(prefix => prefix.length <= 64)
@@ -866,7 +894,7 @@ return view.extend({
 				}
 			} catch (error) {
 				upstreamInfo.replaceChildren(note(_('上游状态读取失败，请刷新重试。')));
-				showPreference({});
+				natButton.disabled = true;
 				lanForm.hidden = true;
 				ipv6Feedback.textContent = _('上游状态暂不可用。');
 			} finally {
@@ -879,16 +907,23 @@ return view.extend({
 		const ipv6Panel = E('div', { id: 'blcu-v6' }, [
 			E('div', { class: 'v6-group' }, [ heading(_('上游 IPv6'), refreshButton), upstreamInfo ]),
 			E('div', { class: 'v6-group' }, [
-				heading(_('双栈域名优先使用 IPv6'), prefer),
-				E('div', { class: 'v6-copy' }, [
-					note(_('OpenClash 接管的 TCP 连接优先使用 IPv6，连接失败时回退到 IPv4。')),
-					note(_('需要安装 OpenClash（Mihomo 内核），使用 Fake-IP 和全局直连模式。切换后会重启 OpenClash。')),
-					preferMessage
-				])
+				heading(_('NAT66 共享上游 IPv6'), natButton),
+				lanField(_('上游接口'), natWan), natStatus,
+				note(_('适用于没有委派前缀的网络。LAN 设备共享上游地址，客户端自行选择 IPv4 或 IPv6。不会修改 DNS。')),
+				cleanup
 			]),
 			E('div', { class: 'v6-group' }, [ heading(_('向 LAN 下发'), ''), lanForm, ipv6Feedback ])
 		]);
 		panel(section, 'ipv6', '_ipv6', '', ipv6Panel);
+
+		const forceV6 = section.taboption('ipv6', form.Flag, 'force_v6', _('强制双栈域名使用 IPv6'),
+			_('需先启用 NAT66。使用上游 IPv6 DNS 查询公网 AAAA，命中时不返回 A 记录。纯 IPv4 域名沿用原解析。IPv6 故障时双栈网站可能无法访问。切换会短暂重启 DNS。'));
+		forceV6.default = '0';
+		forceV6.rmempty = false;
+		forceV6.validate = function(sid, value) {
+			return value !== '1' || uci.get('blcu-portal', 'nat66', 'upstream') ?
+				true : _('请先启用 NAT66 并保存应用。');
+		};
 
 		const logBody = E('tbody');
 		const logFeedback = E('div', { role: 'status', class: 'log-message' }, _('正在读取认证日志…'));

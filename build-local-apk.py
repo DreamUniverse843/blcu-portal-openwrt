@@ -12,7 +12,7 @@ parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
 OUT = args.output
 OUT.mkdir(parents=True, exist_ok=True)
-VERSION = "0.5.7-r1"
+VERSION = "0.5.9-r1"
 ARCH = "mipsel_24kc"
 
 
@@ -74,6 +74,7 @@ def build(package, description, dependencies, files):
 
 build("blcu-portal", "BLCU campus portal service", ["python3", "curl", "ca-bundle", "ubus"], [
     ("usr/bin/blcu-portal", ROOT / "files/blcu-portal", 0o755),
+    ("usr/bin/blcu-dns", ROOT / "files/blcu_dns.py", 0o755),
     ("etc/init.d/blcu-portal", ROOT / "files/blcu-portal.init", 0o755),
     ("etc/config/blcu-portal", ROOT / "files/blcu-portal.config", 0o600),
 ])

@@ -24,7 +24,7 @@ SECRETS = Path("/etc/blcu-portal/credentials.json")
 LAST_LOGIN = SECRETS.parent / "last-login.json"
 EVENT_LOG = SECRETS.parent / "authentication-log.json"
 UPDATE_STATE = Path("/tmp/blcu-portal-update.json")
-VERSION = "0.5.7"
+VERSION = "0.5.9"
 PAUSED = SECRETS.parent / "paused"
 AUTH_LOCK = Path("/var/lock/blcu-portal.lock")
 POOL = SECRETS.parent / "accounts.json"
@@ -1157,7 +1157,9 @@ def serve_rpc(mode, interface, server_ip, address_mode, server_ipv6, update_sour
             setting = json.load(sys.stdin).get("enabled")
             if setting not in ("0", "1"):
                 raise Stop("请指定是否启用 IPv6 优先")
-            result = {"ok": True, "message": set_preference(setting == "1")}
+            if setting == "1":
+                raise Stop("旧版覆写仅支持移除")
+            result = {"ok": True, "message": set_preference(False)}
         except (Stop, OSError, ValueError, AttributeError, subprocess.TimeoutExpired) as failure:
             result = {"ok": False, "message": str(failure) if isinstance(failure, Stop)
                       else "无法更新 OpenClash，请刷新状态核对"}

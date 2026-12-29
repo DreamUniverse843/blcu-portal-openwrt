@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=blcu-portal
-PKG_VERSION:=0.5.7
+PKG_VERSION:=0.5.9
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -40,6 +40,7 @@ endef
 define Package/blcu-portal/install
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/config
 	$(INSTALL_BIN) ./files/blcu-portal $(1)/usr/bin/blcu-portal
+	$(INSTALL_BIN) ./files/blcu_dns.py $(1)/usr/bin/blcu-dns
 	$(INSTALL_BIN) ./files/blcu-portal.init $(1)/etc/init.d/blcu-portal
 	$(INSTALL_CONF) ./files/blcu-portal.config $(1)/etc/config/blcu-portal
 endef
